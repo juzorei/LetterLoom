@@ -342,6 +342,107 @@ fn list_search_and_show_work_on_an_indexed_database() {
 }
 
 #[test]
+fn oauth2_account_list_and_dry_run_never_print_or_require_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("letterloom.toml");
+    fs::write(
+        &config,
+        r#"
+database = "data/oauth.db"
+
+[[accounts]]
+name = "oauth"
+email = "oauth@example.com"
+imap_host = "imap.example.com"
+smtp_host = "smtp.example.com"
+username = "oauth@example.com"
+
+[accounts.oauth2]
+access_token_env = "LETTERLOOM_SMOKE_OAUTH_ACCESS"
+refresh_token_env = "LETTERLOOM_SMOKE_OAUTH_REFRESH"
+client_id_env = "LETTERLOOM_SMOKE_OAUTH_CLIENT_ID"
+client_secret_env = "LETTERLOOM_SMOKE_OAUTH_CLIENT_SECRET"
+token_url = "https://oauth.invalid/token"
+"#,
+    )
+    .unwrap();
+    let config_arg = config.to_str().unwrap();
+
+    let output = Command::new(BIN)
+        .args(["--config", config_arg, "account", "list"])
+        .env("LETTERLOOM_SMOKE_OAUTH_ACCESS", "access-secret-123")
+        .env("LETTERLOOM_SMOKE_OAUTH_REFRESH", "refresh-secret-123")
+        .env("LETTERLOOM_SMOKE_OAUTH_CLIENT_ID", "client-id")
+        .env("LETTERLOOM_SMOKE_OAUTH_CLIENT_SECRET", "client-secret-123")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("oauth"));
+    for secret in [
+        "access-secret-123",
+        "refresh-secret-123",
+        "client-secret-123",
+    ] {
+        assert!(!stdout.contains(secret), "account list leaked a secret");
+    }
+
+    let output = Command::new(BIN)
+        .args([
+            "--config",
+            config_arg,
+            "send",
+            "--account",
+            "oauth",
+            "--to",
+            "alice@example.com",
+            "--subject",
+            "OAuth dry run",
+            "--body",
+            "Hello over OAuth2",
+            "--dry-run",
+        ])
+        .env_remove("LETTERLOOM_SMOKE_OAUTH_ACCESS")
+        .env_remove("LETTERLOOM_SMOKE_OAUTH_REFRESH")
+        .env_remove("LETTERLOOM_SMOKE_OAUTH_CLIENT_ID")
+        .env_remove("LETTERLOOM_SMOKE_OAUTH_CLIENT_SECRET")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("From: oauth@example.com"));
+    assert!(stdout.contains("Subject: OAuth dry run"));
+    assert!(stdout.contains("Hello over OAuth2"));
+
+    let output = Command::new(BIN)
+        .args(["--config", config_arg, "sync", "--account", "oauth"])
+        .env_remove("LETTERLOOM_SMOKE_OAUTH_ACCESS")
+        .env_remove("LETTERLOOM_SMOKE_OAUTH_REFRESH")
+        .env_remove("LETTERLOOM_SMOKE_OAUTH_CLIENT_ID")
+        .env_remove("LETTERLOOM_SMOKE_OAUTH_CLIENT_SECRET")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("LETTERLOOM_SMOKE_OAUTH_REFRESH"));
+    for secret in [
+        "access-secret-123",
+        "refresh-secret-123",
+        "client-secret-123",
+    ] {
+        assert!(!stderr.contains(secret), "sync error leaked a secret");
+    }
+}
+
+#[test]
 fn help_and_version_work() {
     let output = Command::new(BIN).arg("--help").output().unwrap();
     assert!(output.status.success());

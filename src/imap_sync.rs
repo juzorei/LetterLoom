@@ -562,4 +562,15 @@ password_env = "WORK_PASSWORD"
         let err = sync_account(&mut db, &account, None, Some(0)).unwrap_err();
         assert!(err.to_string().contains("at least 1"));
     }
+
+    #[test]
+    fn xoauth2_authenticator_sends_bearer_and_rejects_error_challenge() {
+        let mut auth = XOAuth2Authenticator::new("me@example.com", "ya29.secret-token");
+        assert_eq!(
+            auth.process(&[]),
+            b"user=me@example.com\x01auth=Bearer ya29.secret-token\x01\x01".to_vec()
+        );
+        assert!(auth.process(b"{\"status\":\"400\"}").is_empty());
+        assert!(auth.process(b"bad challenge").is_empty());
+    }
 }

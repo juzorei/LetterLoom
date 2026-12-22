@@ -400,13 +400,9 @@ mod tests {
     fn plaintext_remote_send_is_refused_before_connecting() {
         let acc = account("smtp.example.com", 2525, false);
         let prepared = prepare(&acc, &plain_request()).unwrap();
-        let err = send_prepared(
-            &acc,
-            &Credential::Password("unused".to_string()),
-            &prepared,
-        )
-        .unwrap_err()
-        .to_string();
+        let err = send_prepared(&acc, &Credential::Password("unused".to_string()), &prepared)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("loopback"));
     }
 
@@ -421,6 +417,29 @@ mod tests {
         assert!(!is_loopback_host("smtp.example.com"));
         assert!(!is_loopback_host("10.0.0.1"));
         assert!(!is_loopback_host("localhost.evil.example"));
+    }
+
+    #[test]
+    fn selects_smtp_credentials_and_mechanisms() {
+        let (credentials, mechanisms) = smtp_auth(
+            "me@example.com",
+            &Credential::Password("app-password".to_string()),
+        );
+        assert_eq!(mechanisms, vec![Mechanism::Plain, Mechanism::Login]);
+        assert_eq!(
+            Mechanism::Plain.response(&credentials, None).unwrap(),
+            "\0me@example.com\0app-password"
+        );
+
+        let (credentials, mechanisms) = smtp_auth(
+            "me@example.com",
+            &Credential::AccessToken("access-token-123".to_string()),
+        );
+        assert_eq!(mechanisms, vec![Mechanism::Xoauth2]);
+        assert_eq!(
+            Mechanism::Xoauth2.response(&credentials, None).unwrap(),
+            "user=me@example.com\x01auth=Bearer access-token-123\x01\x01"
+        );
     }
 
     #[test]

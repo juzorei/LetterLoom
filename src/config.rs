@@ -289,13 +289,9 @@ pub fn refresh_access_token(
         .build()
         .context("failed to build HTTP client for OAuth2 token refresh")?;
 
-    let response = client
-        .post(token_url)
-        .form(&form)
-        .send()
-        .map_err(|err| {
-            anyhow::anyhow!("OAuth2 token refresh request to '{token_url}' failed: {err}")
-        })?;
+    let response = client.post(token_url).form(&form).send().map_err(|err| {
+        anyhow::anyhow!("OAuth2 token refresh request to '{token_url}' failed: {err}")
+    })?;
 
     let status = response.status();
     let body = response
@@ -571,5 +567,363 @@ password_env = "Y"
         fs::write(&path, sample_toml()).unwrap();
         let cfg = Config::load(&path).unwrap();
         assert_eq!(cfg.accounts[0].name, "personal");
+    }
+
+    struct EnvCleanup(&'static [&'static str]);
+
+    impl Drop for EnvCleanup {
+        fn drop(&mut self) {
+            for name in self.0 {
+                env::remove_var(name);
+            }
+        }
+    }
+
+    #[test]
+    fn parses_oauth2_config() {
+        let cfg = Config::from_toml_str(
+            r#"
+[[accounts]]
+name = "oauth"
+email = "oauth@example.com"
+imap_host = "imap.example.com"
+smtp_host = "smtp.example.com"
+username = "oauth@example.com"
+
+[accounts.oauth2]
+access_token_env = "GMAIL_ACCESS_TOKEN"
+refresh_token_env = "GMAIL_REFRESH_TOKEN"
+client_id_env = "GMAIL_CLIENT_ID"
+client_secret_env = "GMAIL_CLIENT_SECRET"
+token_url = "https://oauth2.googleapis.com/token"
+"#,
+        )
+        .unwrap();
+        let account = &cfg.accounts[0];
+        assert!(account.password_env.is_empty());
+        let oauth2 = account.oauth2.as_ref().unwrap();
+        assert_eq!(
+            oauth2.access_token_env.as_deref(),
+            Some("GMAIL_ACCESS_TOKEN")
+        );
+        assert_eq!(
+            oauth2.refresh_token_env.as_deref(),
+            Some("GMAIL_REFRESH_TOKEN")
+        );
+        assert_eq!(oauth2.client_id_env.as_deref(), Some("GMAIL_CLIENT_ID"));
+        assert_eq!(
+            oauth2.client_secret_env.as_deref(),
+            Some("GMAIL_CLIENT_SECRET")
+        );
+        assert_eq!(
+            oauth2.token_url.as_deref(),
+            Some("https://oauth2.googleapis.com/token")
+        );
+    }
+
+    #[test]
+    fn requires_password_env_or_oauth2() {
+        let missing = r#"
+[[accounts]]
+name = "broken"
+email = "broken@example.com"
+imap_host = "imap.example.com"
+smtp_host = "smtp.example.com"
+username = "broken@example.com"
+"#;
+        let err = Config::from_toml_str(missing).unwrap_err().to_string();
+        assert!(err.contains("broken"));
+        assert!(err.contains("password_env"));
+        assert!(err.contains("oauth2"));
+
+        let empty = format!("{missing}password_env = \"\"\n");
+        assert!(Config::from_toml_str(&empty).is_err());
+
+        let with_oauth2 = r#"
+[[accounts]]
+name = "oauth"
+email = "oauth@example.com"
+imap_host = "imap.example.com"
+smtp_host = "smtp.example.com"
+username = "oauth@example.com"
+
+[accounts.oauth2]
+access_token_env = "OAUTH_ACCESS_TOKEN"
+"#;
+        let cfg = Config::from_toml_str(with_oauth2).unwrap();
+        assert!(cfg.accounts[0].oauth2.is_some());
+    }
+
+    #[test]
+    fn rejects_unknown_oauth2_fields() {
+        let raw = r#"
+[[accounts]]
+name = "oauth"
+email = "oauth@example.com"
+imap_host = "imap.example.com"
+smtp_host = "smtp.example.com"
+username = "oauth@example.com"
+
+[accounts.oauth2]
+access_token = "raw-secret-must-not-be-in-config"
+"#;
+        assert!(Config::from_toml_str(raw).is_err());
+    }
+
+    #[test]
+    fn credential_uses_password_without_oauth2() {
+        let mut acc = Config::from_toml_str(sample_toml())
+            .unwrap()
+            .accounts
+            .remove(0);
+        acc.password_env = "LETTERLOOM_UNIT_TEST_CRED_PASSWORD".to_string();
+        let _cleanup = EnvCleanup(&["LETTERLOOM_UNIT_TEST_CRED_PASSWORD"]);
+        env::set_var(&acc.password_env, "pw-value");
+        let credential = acc.credential().unwrap();
+        assert_eq!(credential, Credential::Password("pw-value".to_string()));
+        assert_eq!(credential.kind(), "password");
+        assert!(!format!("{credential:?}").contains("pw-value"));
+        env::remove_var(&acc.password_env);
+        let err = acc.credential().unwrap_err().to_string();
+        assert!(err.contains("LETTERLOOM_UNIT_TEST_CRED_PASSWORD"));
+        assert!(!err.contains("pw-value"));
+    }
+
+    #[test]
+    fn credential_prefers_access_token_from_env() {
+        let cfg = Config::from_toml_str(
+            r#"
+[[accounts]]
+name = "oauth"
+email = "oauth@example.com"
+imap_host = "imap.example.com"
+smtp_host = "smtp.example.com"
+username = "oauth@example.com"
+
+[accounts.oauth2]
+access_token_env = "LETTERLOOM_UNIT_TEST_ACCESS_TOKEN"
+token_url = "http://127.0.0.1:1/unreachable"
+"#,
+        )
+        .unwrap();
+        let _cleanup = EnvCleanup(&["LETTERLOOM_UNIT_TEST_ACCESS_TOKEN"]);
+        env::set_var("LETTERLOOM_UNIT_TEST_ACCESS_TOKEN", "access-token-value");
+        let credential = cfg.accounts[0].credential().unwrap();
+        assert_eq!(
+            credential,
+            Credential::AccessToken("access-token-value".to_string())
+        );
+        assert_eq!(credential.kind(), "oauth2");
+        assert!(!format!("{credential:?}").contains("access-token-value"));
+    }
+
+    #[test]
+    fn credential_refreshes_access_token_via_token_endpoint() {
+        use wiremock::matchers::{body_string_contains, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/token"))
+                .and(header("content-type", "application/x-www-form-urlencoded"))
+                .and(body_string_contains("grant_type=refresh_token"))
+                .and(body_string_contains("refresh_token=refresh-secret-123"))
+                .and(body_string_contains("client_id=client-123"))
+                .and(body_string_contains("client_secret=client-secret-456"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "fresh-access-token",
+                    "token_type": "Bearer",
+                    "expires_in": 3600
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            server
+        });
+
+        let _cleanup = EnvCleanup(&[
+            "LETTERLOOM_UT_REFRESH_ACCESS",
+            "LETTERLOOM_UT_REFRESH_TOKEN",
+            "LETTERLOOM_UT_REFRESH_CLIENT_ID",
+            "LETTERLOOM_UT_REFRESH_CLIENT_SECRET",
+        ]);
+        env::remove_var("LETTERLOOM_UT_REFRESH_ACCESS");
+        env::set_var("LETTERLOOM_UT_REFRESH_TOKEN", "refresh-secret-123");
+        env::set_var("LETTERLOOM_UT_REFRESH_CLIENT_ID", "client-123");
+        env::set_var("LETTERLOOM_UT_REFRESH_CLIENT_SECRET", "client-secret-456");
+
+        let raw = format!(
+            r#"
+[[accounts]]
+name = "oauth"
+email = "oauth@example.com"
+imap_host = "imap.example.com"
+smtp_host = "smtp.example.com"
+username = "oauth@example.com"
+
+[accounts.oauth2]
+access_token_env = "LETTERLOOM_UT_REFRESH_ACCESS"
+refresh_token_env = "LETTERLOOM_UT_REFRESH_TOKEN"
+client_id_env = "LETTERLOOM_UT_REFRESH_CLIENT_ID"
+client_secret_env = "LETTERLOOM_UT_REFRESH_CLIENT_SECRET"
+token_url = "{}/token"
+"#,
+            server.uri()
+        );
+        let cfg = Config::from_toml_str(&raw).unwrap();
+        let credential = cfg.accounts[0].credential().unwrap();
+        assert_eq!(
+            credential,
+            Credential::AccessToken("fresh-access-token".to_string())
+        );
+
+        rt.block_on(server.verify());
+    }
+
+    #[test]
+    fn refresh_access_token_omits_client_secret_for_public_clients() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/token"))
+                .and(body_string_contains("grant_type=refresh_token"))
+                .and(body_string_contains("refresh_token=rt-public"))
+                .and(body_string_contains("client_id=cid-public"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "public-token"
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            server
+        });
+
+        let token = refresh_access_token(
+            &format!("{}/token", server.uri()),
+            "rt-public",
+            "cid-public",
+            None,
+        )
+        .unwrap();
+        assert_eq!(token, "public-token");
+
+        let requests = rt.block_on(server.received_requests()).unwrap();
+        assert_eq!(requests.len(), 1);
+        let body = String::from_utf8_lossy(&requests[0].body);
+        assert!(body.contains("grant_type=refresh_token"));
+        assert!(body.contains("refresh_token=rt-public"));
+        assert!(body.contains("client_id=cid-public"));
+        assert!(!body.contains("client_secret"));
+
+        rt.block_on(server.verify());
+    }
+
+    #[test]
+    fn oauth2_errors_do_not_leak_secrets() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _cleanup = EnvCleanup(&[
+            "LETTERLOOM_UT_ERR_ACCESS",
+            "LETTERLOOM_UT_ERR_REFRESH",
+            "LETTERLOOM_UT_ERR_CLIENT_ID",
+            "LETTERLOOM_UT_ERR_CLIENT_SECRET",
+        ]);
+
+        // Missing access token and incomplete refresh configuration.
+        let incomplete = Config::from_toml_str(
+            r#"
+[[accounts]]
+name = "oauth"
+email = "oauth@example.com"
+imap_host = "imap.example.com"
+smtp_host = "smtp.example.com"
+username = "oauth@example.com"
+
+[accounts.oauth2]
+access_token_env = "LETTERLOOM_UT_ERR_ACCESS"
+"#,
+        )
+        .unwrap();
+        env::remove_var("LETTERLOOM_UT_ERR_ACCESS");
+        let err = incomplete.accounts[0].credential().unwrap_err().to_string();
+        assert!(err.contains("LETTERLOOM_UT_ERR_ACCESS"));
+        assert!(err.contains("refresh_token_env"));
+        assert!(err.contains("client_id_env"));
+        assert!(err.contains("token_url"));
+
+        // Refresh flow configured, but a required environment variable is unset.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/token"))
+                .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                    "error": "invalid_grant",
+                    "error_description": "refresh-secret-leak client-secret-leak"
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            server
+        });
+        let raw = format!(
+            r#"
+[[accounts]]
+name = "oauth"
+email = "oauth@example.com"
+imap_host = "imap.example.com"
+smtp_host = "smtp.example.com"
+username = "oauth@example.com"
+
+[accounts.oauth2]
+access_token_env = "LETTERLOOM_UT_ERR_ACCESS"
+refresh_token_env = "LETTERLOOM_UT_ERR_REFRESH"
+client_id_env = "LETTERLOOM_UT_ERR_CLIENT_ID"
+client_secret_env = "LETTERLOOM_UT_ERR_CLIENT_SECRET"
+token_url = "{}/token"
+"#,
+            server.uri()
+        );
+        let complete = Config::from_toml_str(&raw).unwrap();
+
+        env::remove_var("LETTERLOOM_UT_ERR_ACCESS");
+        env::set_var("LETTERLOOM_UT_ERR_REFRESH", "refresh-secret-leak");
+        env::remove_var("LETTERLOOM_UT_ERR_CLIENT_ID");
+        env::set_var("LETTERLOOM_UT_ERR_CLIENT_SECRET", "client-secret-leak");
+        let err = complete.accounts[0].credential().unwrap_err().to_string();
+        assert!(err.contains("LETTERLOOM_UT_ERR_CLIENT_ID"));
+        assert!(!err.contains("refresh-secret-leak"));
+        assert!(!err.contains("client-secret-leak"));
+
+        // Token endpoint rejects the request; the response body echoes secrets
+        // that must not appear in the returned error.
+        env::set_var("LETTERLOOM_UT_ERR_CLIENT_ID", "client-id-public");
+        let err = format!("{:#}", complete.accounts[0].credential().unwrap_err());
+        assert!(err.contains("OAuth2 token refresh failed"));
+        assert!(err.contains("HTTP 400"));
+        assert!(err.contains("invalid_grant"));
+        assert!(!err.contains("refresh-secret-leak"));
+        assert!(!err.contains("client-secret-leak"));
+
+        rt.block_on(server.verify());
     }
 }
