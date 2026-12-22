@@ -16,7 +16,7 @@ Local-first email core and MCP server for AI agents in one Rust binary. It synch
 ## Features
 
 - IMAP over implicit TLS with `UIDVALIDITY`/`last_uid` tracking and resume after interruption.
-- MIME parsing: headers, `text/plain`, HTML, attachments metadata.
+- MIME parsing: headers, `text/plain`, HTML, attachments metadata and contents.
 - HTML sanitization: scripts, frames, forms, event handlers and `javascript:` URLs removed.
 - SQLite FTS5 search with snippets and Unicode support.
 - SMTP with implicit TLS (465) or STARTTLS, `--html` multipart messages, `--dry-run`.
@@ -71,6 +71,7 @@ Passwords are read from environment variables and never stored in the config fil
 | `list [--account NAME] [--folder FOLDER] [--limit 50]` | List recent messages |
 | `search "query" [--limit 20]` | Full-text search |
 | `show <id>` | Show headers, body and attachments metadata |
+| `download <attachment-id> --output PATH` | Save an attachment to a file |
 | `send --account NAME --to ... --subject ... --body ... [--html FILE] [--dry-run]` | Send via SMTP |
 | `mcp` | Run the read-only MCP stdio server |
 
@@ -81,7 +82,7 @@ Passwords are read from environment variables and never stored in the config fil
 ## Limitations
 
 - No OAuth2/XOAUTH2, EWS/Graph, PGP/S-MIME or desktop UI.
-- No attachment content storage, Sent copy or flag/expunge synchronization.
+- No Sent copy, flag/expunge synchronization or OAuth2.
 - IMAP/SMTP require network access to real mail servers for end-to-end testing.
 
 ## Development
