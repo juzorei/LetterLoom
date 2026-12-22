@@ -173,10 +173,7 @@ where
 /// server state. Only local UIDs that are present on the server with a
 /// different flag set are returned, ordered by UID. Remote-only UIDs are new
 /// messages handled by the regular fetch path and are ignored here.
-pub fn plan_flag_updates(
-    local: &[(u32, String)],
-    remote: &[(u32, String)],
-) -> Vec<(u32, String)> {
+pub fn plan_flag_updates(local: &[(u32, String)], remote: &[(u32, String)]) -> Vec<(u32, String)> {
     let local_by_uid: BTreeMap<u32, &str> = local
         .iter()
         .map(|(uid, flags)| (*uid, flags.as_str()))
@@ -445,16 +442,8 @@ async fn sync_account_async(
     let outcome: Result<Vec<SyncReport>> = async {
         let mut reports = Vec::with_capacity(folders.len());
         for folder in folders {
-            let report = sync_folder(
-                &mut session,
-                db,
-                account_id,
-                account,
-                folder,
-                limit,
-                prune,
-            )
-            .await?;
+            let report =
+                sync_folder(&mut session, db, account_id, account, folder, limit, prune).await?;
             reports.push(report);
         }
         Ok(reports)
@@ -617,10 +606,8 @@ where
             flags_updated = db.apply_flag_updates(folder.id, &updates)?;
 
             if prune {
-                let local_uids: Vec<u32> =
-                    local_flags.iter().map(|(uid, _)| *uid).collect();
-                let remote_uids: Vec<u32> =
-                    remote_flags.iter().map(|(uid, _)| *uid).collect();
+                let local_uids: Vec<u32> = local_flags.iter().map(|(uid, _)| *uid).collect();
+                let remote_uids: Vec<u32> = remote_flags.iter().map(|(uid, _)| *uid).collect();
                 if remote_uids.is_empty() && !local_uids.is_empty() {
                     warnings.push(format!(
                         "prune skipped: server reported no messages in folder '{folder_name}', local messages kept"
@@ -766,10 +753,7 @@ password_env = "WORK_PASSWORD"
             (Some(5), "\\Seen".to_string()),
         ]);
         // Sorted by UID; duplicate entries keep the last value; no-UID entries are dropped.
-        assert_eq!(
-            parsed,
-            vec![(2, String::new()), (5, "\\Seen".to_string())]
-        );
+        assert_eq!(parsed, vec![(2, String::new()), (5, "\\Seen".to_string())]);
 
         assert_eq!(
             parse_uid_flags([(Some(1), "\\Seen \\Flagged \\Seen".to_string())]),

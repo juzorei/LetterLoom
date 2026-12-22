@@ -817,7 +817,11 @@ impl Database {
 
     /// Applies `(uid, flags)` updates to stored messages of a folder and
     /// returns how many rows were changed. Unknown UIDs are ignored.
-    pub fn apply_flag_updates(&mut self, folder_id: i64, updates: &[(u32, String)]) -> Result<usize> {
+    pub fn apply_flag_updates(
+        &mut self,
+        folder_id: i64,
+        updates: &[(u32, String)],
+    ) -> Result<usize> {
         let tx = self.conn.transaction()?;
         let mut changed = 0usize;
         for (uid, flags) in updates {
@@ -1445,10 +1449,7 @@ password_env = "LETTERLOOM_DB_TEST_PASSWORD"
         assert_eq!(specific.len(), 1);
         assert_eq!(specific[0].subject, "Archived");
 
-        assert!(db
-            .export_messages(Some("nobody"), None)
-            .unwrap()
-            .is_empty());
+        assert!(db.export_messages(Some("nobody"), None).unwrap().is_empty());
         assert!(db
             .export_messages(None, Some("Missing"))
             .unwrap()
@@ -1482,10 +1483,7 @@ password_env = "LETTERLOOM_DB_TEST_PASSWORD"
 
         assert_eq!(
             db.folder_message_flags(folder.id).unwrap(),
-            vec![
-                (1u32, "\\Seen".to_string()),
-                (2u32, "\\Seen".to_string())
-            ]
+            vec![(1u32, "\\Seen".to_string()), (2u32, "\\Seen".to_string())]
         );
 
         let changed = db
@@ -1544,7 +1542,10 @@ password_env = "LETTERLOOM_DB_TEST_PASSWORD"
 
         assert_eq!(db.delete_messages_by_uid(folder.id, &[5, 77]).unwrap(), 1);
         assert!(db.get_message(removed_id).unwrap().is_none());
-        assert!(db.search_messages("uniqueprunetoken", 20).unwrap().is_empty());
+        assert!(db
+            .search_messages("uniqueprunetoken", 20)
+            .unwrap()
+            .is_empty());
         assert_eq!(db.search_messages("Removed", 20).unwrap().len(), 0);
         let attachments: i64 = db
             .conn

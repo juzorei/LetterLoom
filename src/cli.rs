@@ -374,10 +374,7 @@ fn cmd_export(db_path: &Path, args: ExportArgs) -> Result<()> {
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
                     fs::create_dir_all(parent).with_context(|| {
-                        format!(
-                            "failed to create export directory '{}'",
-                            parent.display()
-                        )
+                        format!("failed to create export directory '{}'", parent.display())
                     })?;
                 }
             }
@@ -620,17 +617,14 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let cli =
-            Cli::try_parse_from(["letterloom", "export", "--format", "mbox"]).unwrap();
+        let cli = Cli::try_parse_from(["letterloom", "export", "--format", "mbox"]).unwrap();
         match cli.command {
             Export(args) => assert_eq!(args.format, ExportFormat::Mbox),
             other => panic!("unexpected command: {other:?}"),
         }
 
         assert!(Cli::try_parse_from(["letterloom", "export", "--format", "xml"]).is_err());
-        assert!(
-            Cli::try_parse_from(["letterloom", "export", "--output"]).is_err()
-        );
+        assert!(Cli::try_parse_from(["letterloom", "export", "--output"]).is_err());
     }
 
     #[test]

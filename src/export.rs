@@ -288,6 +288,9 @@ mod tests {
         assert!(value.get("body_html").is_none());
 
         assert_eq!(format_jsonl(&[]).unwrap(), "");
-        assert_eq!(render_export(&[detail()], ExportFormat::Jsonl).unwrap(), rendered);
+        assert_eq!(
+            render_export(&[detail()], ExportFormat::Jsonl).unwrap(),
+            rendered
+        );
     }
 }

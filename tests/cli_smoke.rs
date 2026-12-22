@@ -472,12 +472,19 @@ fn export_writes_mbox_and_jsonl_to_stdout_and_files() {
     assert_eq!(records[1]["flags"], "\\Seen");
     assert_eq!(records[1]["body_text"], "Hello export\nFrom the body");
     assert_eq!(records[1]["attachments"][0]["filename"], "report.pdf");
-    assert_eq!(records[1]["attachments"][0]["content_type"], "application/pdf");
+    assert_eq!(
+        records[1]["attachments"][0]["content_type"],
+        "application/pdf"
+    );
     assert_eq!(records[1]["attachments"][0]["size"], 3);
     assert!(records[1]["attachments"][0].get("data").is_none());
 
     // --output writes the file and creates missing parent directories.
-    let out_path = dir.path().join("nested").join("exports").join("archive.jsonl");
+    let out_path = dir
+        .path()
+        .join("nested")
+        .join("exports")
+        .join("archive.jsonl");
     let output = Command::new(BIN)
         .args([
             "--config",
