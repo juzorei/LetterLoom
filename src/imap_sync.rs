@@ -756,4 +756,68 @@ password_env = "WORK_PASSWORD"
         assert!(auth.process(b"{\"status\":\"400\"}").is_empty());
         assert!(auth.process(b"bad challenge").is_empty());
     }
+
+    #[test]
+    fn parse_uid_flags_sorts_normalizes_and_skips_missing_uid() {
+        let parsed = parse_uid_flags([
+            (Some(5), "\\Seen  \\Flagged".to_string()),
+            (None, "\\Deleted".to_string()),
+            (Some(2), String::new()),
+            (Some(5), "\\Seen".to_string()),
+        ]);
+        // Sorted by UID; duplicate entries keep the last value; no-UID entries are dropped.
+        assert_eq!(
+            parsed,
+            vec![(2, String::new()), (5, "\\Seen".to_string())]
+        );
+
+        assert_eq!(
+            parse_uid_flags([(Some(1), "\\Seen \\Flagged \\Seen".to_string())]),
+            vec![(1, "\\Flagged \\Seen".to_string())]
+        );
+        assert!(parse_uid_flags([]).is_empty());
+    }
+
+    #[test]
+    fn plan_flag_updates_only_returns_changed_stored_uids() {
+        let local = vec![
+            (1, "\\Seen".to_string()),
+            (2, String::new()),
+            (3, "\\Answered".to_string()),
+            (4, "\\Seen \\Flagged".to_string()),
+            (5, "\\seen".to_string()),
+        ];
+        let remote = vec![
+            (1, "\\Seen".to_string()),
+            (2, "\\Seen \\Flagged".to_string()),
+            (3, "\\Answered".to_string()),
+            (4, "\\Flagged \\Seen".to_string()),
+            (5, "\\Seen".to_string()),
+            (6, "\\Seen".to_string()),
+        ];
+        // 1, 3, 4 (order only), 5 (case only) and remote-only 6 produce no update.
+        assert_eq!(
+            plan_flag_updates(&local, &remote),
+            vec![(2, "\\Flagged \\Seen".to_string())]
+        );
+
+        // A cleared flag set is propagated as an empty string.
+        let cleared = vec![(1, String::new())];
+        assert_eq!(
+            plan_flag_updates(&local, &cleared),
+            vec![(1, String::new())]
+        );
+        assert!(plan_flag_updates(&local, &[]).is_empty());
+        assert!(plan_flag_updates(&[], &remote).is_empty());
+    }
+
+    #[test]
+    fn uids_to_prune_lists_missing_local_uids_but_never_prunes_on_empty_remote() {
+        assert_eq!(uids_to_prune(&[1, 2, 3, 2], &[2, 4]), vec![1, 3]);
+        assert_eq!(uids_to_prune(&[1, 2], &[1, 2]), Vec::<u32>::new());
+        assert!(uids_to_prune(&[], &[1, 2]).is_empty());
+
+        // Safety rule: an empty server response must not delete the folder.
+        assert!(uids_to_prune(&[1, 2, 3], &[]).is_empty());
+    }
 }

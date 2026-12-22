@@ -556,6 +556,7 @@ mod tests {
             "INBOX",
             "--limit",
             "25",
+            "--prune",
         ])
         .unwrap();
         match cli.command {
@@ -563,6 +564,7 @@ mod tests {
                 assert_eq!(args.account.as_deref(), Some("personal"));
                 assert_eq!(args.folder.as_deref(), Some("INBOX"));
                 assert_eq!(args.limit, Some(25));
+                assert!(args.prune);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -573,9 +575,62 @@ mod tests {
                 assert_eq!(args.account, None);
                 assert_eq!(args.folder, None);
                 assert_eq!(args.limit, None);
+                assert!(!args.prune);
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_export_options() {
+        let cli = Cli::try_parse_from(["letterloom", "export"]).unwrap();
+        match cli.command {
+            Export(args) => {
+                assert_eq!(args.format, ExportFormat::Mbox);
+                assert_eq!(args.output, None);
+                assert_eq!(args.account, None);
+                assert_eq!(args.folder, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "letterloom",
+            "--config",
+            "c.toml",
+            "export",
+            "--format",
+            "jsonl",
+            "--output",
+            "out/archive.jsonl",
+            "--account",
+            "personal",
+            "--folder",
+            "INBOX",
+        ])
+        .unwrap();
+        assert_eq!(cli.config, PathBuf::from("c.toml"));
+        match cli.command {
+            Export(args) => {
+                assert_eq!(args.format, ExportFormat::Jsonl);
+                assert_eq!(args.output, Some(PathBuf::from("out/archive.jsonl")));
+                assert_eq!(args.account.as_deref(), Some("personal"));
+                assert_eq!(args.folder.as_deref(), Some("INBOX"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["letterloom", "export", "--format", "mbox"]).unwrap();
+        match cli.command {
+            Export(args) => assert_eq!(args.format, ExportFormat::Mbox),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(Cli::try_parse_from(["letterloom", "export", "--format", "xml"]).is_err());
+        assert!(
+            Cli::try_parse_from(["letterloom", "export", "--output"]).is_err()
+        );
     }
 
     #[test]

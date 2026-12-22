@@ -1358,4 +1358,205 @@ password_env = "LETTERLOOM_DB_TEST_PASSWORD"
         assert_eq!(msg.attachments[0].filename, "report.txt");
         assert_eq!(msg.attachments[0].size, 18);
     }
+
+    #[test]
+    fn export_messages_returns_all_matching_rows_sorted_with_content() {
+        let mut db = Database::open_in_memory().unwrap();
+        let (account_id, inbox) = seed(&mut db);
+        let archive = db.get_or_create_folder(account_id, "Archive").unwrap();
+        let work_id = db
+            .upsert_account(&account_cfg("work", "work@example.com"))
+            .unwrap();
+        let work_inbox = db.get_or_create_folder(work_id, "INBOX").unwrap();
+
+        let mut first = new_message(
+            account_id,
+            inbox.id,
+            10,
+            "2025-04-17T10:00:00+00:00",
+            "Second",
+            "second body",
+        );
+        first.from_name = Some("Alice".to_string());
+        first.attachments.push(NewAttachment {
+            filename: "report.pdf".to_string(),
+            content_type: "application/pdf".to_string(),
+            size: 2048,
+            data: b"PDF".to_vec(),
+        });
+        let first_id = db.upsert_message(&first).unwrap();
+
+        let older = db
+            .upsert_message(&new_message(
+                account_id,
+                inbox.id,
+                3,
+                "2025-04-15T10:00:00+00:00",
+                "Oldest",
+                "old body",
+            ))
+            .unwrap();
+        db.upsert_message(&new_message(
+            account_id,
+            archive.id,
+            1,
+            "2025-04-16T10:00:00+00:00",
+            "Archived",
+            "archive body",
+        ))
+        .unwrap();
+        db.upsert_message(&new_message(
+            work_id,
+            work_inbox.id,
+            1,
+            "2025-04-18T10:00:00+00:00",
+            "Work",
+            "work body",
+        ))
+        .unwrap();
+
+        let all = db.export_messages(None, None).unwrap();
+        assert_eq!(all.len(), 4);
+        assert_eq!(
+            all.iter().map(|m| m.subject.as_str()).collect::<Vec<_>>(),
+            vec!["Oldest", "Archived", "Second", "Work"]
+        );
+        assert_eq!(all[0].id, older);
+
+        let personal = db.export_messages(Some("personal"), None).unwrap();
+        assert_eq!(personal.len(), 3);
+        assert!(personal.iter().all(|m| m.account == "personal"));
+        assert_eq!(personal[2].id, first_id);
+        assert_eq!(personal[2].uid, 10);
+        assert_eq!(personal[2].body_text, "second body");
+        assert_eq!(personal[2].message_id.as_deref(), Some("<10@example.com>"));
+        assert_eq!(personal[2].attachments.len(), 1);
+        assert_eq!(personal[2].attachments[0].filename, "report.pdf");
+        assert_eq!(personal[2].attachments[0].content_type, "application/pdf");
+        assert_eq!(personal[2].attachments[0].size, 2048);
+
+        let inbox_only = db.export_messages(None, Some("inbox")).unwrap();
+        assert_eq!(inbox_only.len(), 3);
+        assert!(inbox_only.iter().all(|m| m.folder == "INBOX"));
+
+        let specific = db
+            .export_messages(Some("personal"), Some("Archive"))
+            .unwrap();
+        assert_eq!(specific.len(), 1);
+        assert_eq!(specific[0].subject, "Archived");
+
+        assert!(db
+            .export_messages(Some("nobody"), None)
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .export_messages(None, Some("Missing"))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn apply_flag_updates_changes_only_matching_messages() {
+        let mut db = Database::open_in_memory().unwrap();
+        let (account_id, folder) = seed(&mut db);
+        let first = db
+            .upsert_message(&new_message(
+                account_id,
+                folder.id,
+                1,
+                "2025-04-15T10:00:00+00:00",
+                "One",
+                "one",
+            ))
+            .unwrap();
+        let second = db
+            .upsert_message(&new_message(
+                account_id,
+                folder.id,
+                2,
+                "2025-04-16T10:00:00+00:00",
+                "Two",
+                "two",
+            ))
+            .unwrap();
+
+        assert_eq!(
+            db.folder_message_flags(folder.id).unwrap(),
+            vec![
+                (1u32, "\\Seen".to_string()),
+                (2u32, "\\Seen".to_string())
+            ]
+        );
+
+        let changed = db
+            .apply_flag_updates(
+                folder.id,
+                &[
+                    (2, "\\Flagged \\Seen".to_string()),
+                    (99, "\\Deleted".to_string()),
+                ],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(db.get_message(first).unwrap().unwrap().flags, "\\Seen");
+        assert_eq!(
+            db.get_message(second).unwrap().unwrap().flags,
+            "\\Flagged \\Seen"
+        );
+        assert_eq!(
+            db.folder_message_flags(folder.id).unwrap(),
+            vec![
+                (1u32, "\\Seen".to_string()),
+                (2u32, "\\Flagged \\Seen".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn delete_messages_by_uid_removes_messages_fts_and_attachments() {
+        let mut db = Database::open_in_memory().unwrap();
+        let (account_id, folder) = seed(&mut db);
+        let mut removed = new_message(
+            account_id,
+            folder.id,
+            5,
+            "2025-04-15T10:00:00+00:00",
+            "Removed message",
+            "uniqueprunetoken",
+        );
+        removed.attachments.push(NewAttachment {
+            filename: "gone.bin".to_string(),
+            content_type: "application/octet-stream".to_string(),
+            size: 4,
+            data: b"data".to_vec(),
+        });
+        let removed_id = db.upsert_message(&removed).unwrap();
+        let kept_id = db
+            .upsert_message(&new_message(
+                account_id,
+                folder.id,
+                6,
+                "2025-04-16T10:00:00+00:00",
+                "Kept message",
+                "keepthisword",
+            ))
+            .unwrap();
+
+        assert_eq!(db.delete_messages_by_uid(folder.id, &[5, 77]).unwrap(), 1);
+        assert!(db.get_message(removed_id).unwrap().is_none());
+        assert!(db.search_messages("uniqueprunetoken", 20).unwrap().is_empty());
+        assert_eq!(db.search_messages("Removed", 20).unwrap().len(), 0);
+        let attachments: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM attachments", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(attachments, 0);
+
+        assert!(db.get_message(kept_id).unwrap().is_some());
+        assert_eq!(db.search_messages("keepthisword", 20).unwrap().len(), 1);
+        assert_eq!(
+            db.folder_message_flags(folder.id).unwrap(),
+            vec![(6u32, "\\Seen".to_string())]
+        );
+    }
 }

@@ -342,6 +342,175 @@ fn list_search_and_show_work_on_an_indexed_database() {
 }
 
 #[test]
+fn export_writes_mbox_and_jsonl_to_stdout_and_files() {
+    use letterloom::config::Config;
+    use letterloom::db::{Database, NewAttachment, NewMessage};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = write_config(dir.path());
+    let config = Config::load(&config_path).unwrap();
+    let db_path = config.database_path(&config_path);
+    {
+        let mut db = Database::open(&db_path).unwrap();
+        let account_id = db.upsert_account(&config.accounts[0]).unwrap();
+        let inbox = db.get_or_create_folder(account_id, "INBOX").unwrap();
+        let archive = db.get_or_create_folder(account_id, "Archive").unwrap();
+
+        let make = |folder_id: i64, uid: u32, date: &str, subject: &str, body: &str| NewMessage {
+            account_id,
+            folder_id,
+            uid,
+            message_id: Some(format!("<{uid}@example.com>")),
+            subject: subject.to_string(),
+            from_addr: "alice@example.com".to_string(),
+            from_name: Some("Alice".to_string()),
+            to_addrs: "bob@example.com".to_string(),
+            cc_addrs: "carol@example.com".to_string(),
+            date: date.to_string(),
+            flags: "\\Seen".to_string(),
+            body_text: body.to_string(),
+            body_html: Some("<p>html fallback</p>".to_string()),
+            attachments: Vec::new(),
+        };
+
+        // Inserted out of chronological order to verify export sorting.
+        let mut later = make(
+            inbox.id,
+            9,
+            "2025-04-17T11:12:00+02:00",
+            "Second export",
+            "Hello export\nFrom the body",
+        );
+        later.attachments.push(NewAttachment {
+            filename: "report.pdf".to_string(),
+            content_type: "application/pdf".to_string(),
+            size: 3,
+            data: b"PDF".to_vec(),
+        });
+        db.upsert_message(&later).unwrap();
+        db.upsert_message(&make(
+            inbox.id,
+            4,
+            "2025-04-15T10:30:00Z",
+            "Oldest export",
+            "Oldest body",
+        ))
+        .unwrap();
+        db.upsert_message(&make(
+            archive.id,
+            1,
+            "2025-04-16T08:00:00Z",
+            "Archived export",
+            "Archive body",
+        ))
+        .unwrap();
+    }
+    let config_arg = config_path.to_str().unwrap();
+
+    // Default format is mbox, printed to stdout.
+    let output = Command::new(BIN)
+        .args(["--config", config_arg, "export"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.starts_with("From alice@example.com Tue Apr 15 10:30:00 2025\n"));
+    let oldest_pos = stdout.find("Subject: Oldest export\n").unwrap();
+    let archived_pos = stdout.find("Subject: Archived export\n").unwrap();
+    let second_pos = stdout.find("Subject: Second export\n").unwrap();
+    assert!(oldest_pos < archived_pos && archived_pos < second_pos);
+    assert_eq!(stdout.matches("From alice@example.com ").count(), 3);
+    assert!(stdout.contains("From: Alice <alice@example.com>\n"));
+    assert!(stdout.contains("To: bob@example.com\n"));
+    assert!(stdout.contains("Cc: carol@example.com\n"));
+    assert!(stdout.contains("Message-ID: <4@example.com>\n"));
+    assert!(stdout.contains("Oldest body\n\n"));
+    assert!(stdout.contains(">From the body\n"));
+    assert!(stdout.ends_with("\n\n"));
+
+    // JSON Lines with account and folder filters (folder is case-insensitive).
+    let output = Command::new(BIN)
+        .args([
+            "--config",
+            config_arg,
+            "export",
+            "--format",
+            "jsonl",
+            "--account",
+            "personal",
+            "--folder",
+            "inbox",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let records: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("every jsonl line must be JSON"))
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["subject"], "Oldest export");
+    assert_eq!(records[1]["subject"], "Second export");
+    assert_eq!(records[1]["account"], "personal");
+    assert_eq!(records[1]["folder"], "INBOX");
+    assert_eq!(records[1]["uid"], 9);
+    assert_eq!(records[1]["message_id"], "<9@example.com>");
+    assert_eq!(records[1]["from_addr"], "alice@example.com");
+    assert_eq!(records[1]["from_name"], "Alice");
+    assert_eq!(records[1]["to_addrs"], "bob@example.com");
+    assert_eq!(records[1]["cc_addrs"], "carol@example.com");
+    assert_eq!(records[1]["date"], "2025-04-17T11:12:00+02:00");
+    assert_eq!(records[1]["flags"], "\\Seen");
+    assert_eq!(records[1]["body_text"], "Hello export\nFrom the body");
+    assert_eq!(records[1]["attachments"][0]["filename"], "report.pdf");
+    assert_eq!(records[1]["attachments"][0]["content_type"], "application/pdf");
+    assert_eq!(records[1]["attachments"][0]["size"], 3);
+    assert!(records[1]["attachments"][0].get("data").is_none());
+
+    // --output writes the file and creates missing parent directories.
+    let out_path = dir.path().join("nested").join("exports").join("archive.jsonl");
+    let output = Command::new(BIN)
+        .args([
+            "--config",
+            config_arg,
+            "export",
+            "--format",
+            "jsonl",
+            "--folder",
+            "Archive",
+            "--output",
+            out_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("exported 1 message(s)"), "stdout: {stdout}");
+    assert!(stdout.contains("jsonl"), "stdout: {stdout}");
+    let written = fs::read_to_string(&out_path).unwrap();
+    let lines: Vec<Value> = written
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["subject"], "Archived export");
+    assert_eq!(lines[0]["folder"], "Archive");
+}
+
+#[test]
 fn oauth2_account_list_and_dry_run_never_print_or_require_secrets() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("letterloom.toml");
@@ -447,7 +616,9 @@ fn help_and_version_work() {
     let output = Command::new(BIN).arg("--help").output().unwrap();
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for command in ["account", "sync", "list", "search", "show", "send", "mcp"] {
+    for command in [
+        "account", "sync", "list", "search", "show", "download", "export", "send", "mcp",
+    ] {
         assert!(stdout.contains(command), "help should mention {command}");
     }
     let output = Command::new(BIN).arg("--version").output().unwrap();
