@@ -1,6 +1,6 @@
 //! LetterLoom: local-first email core with an MCP server for AI agents.
 //!
-//! Copyright (C) 2026 LetterLoom contributors.
+//! Copyright (C) 2026 juzorei.
 //! Licensed under the GNU Affero General Public License v3.0 or later.
 
 pub mod cli;

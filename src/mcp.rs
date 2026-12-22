@@ -672,6 +672,7 @@ folders = ["INBOX", "Archive"]
             filename: "report.pdf".to_string(),
             content_type: "application/pdf".to_string(),
             size: 1234,
+            data: Vec::new(),
         });
         db.upsert_message(&first).unwrap();
 
