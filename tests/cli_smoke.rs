@@ -1,0 +1,334 @@
+//! End-to-end smoke tests that run the compiled `letterloom` binary.
+//! No network access is required or performed.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::{json, Value};
+
+const BIN: &str = env!("CARGO_BIN_EXE_letterloom");
+
+fn write_config(dir: &Path) -> PathBuf {
+    let path = dir.join("letterloom.toml");
+    fs::write(
+        &path,
+        r#"
+database = "data/smoke.db"
+
+[[accounts]]
+name = "personal"
+email = "me@example.com"
+imap_host = "imap.example.com"
+imap_port = 993
+imap_tls = true
+smtp_host = "smtp.example.com"
+smtp_port = 465
+smtp_tls = true
+username = "me@example.com"
+password_env = "LETTERLOOM_SMOKE_SECRET"
+folders = ["INBOX"]
+"#,
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn mcp_stdio_roundtrip_emits_only_json_rpc_on_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path());
+
+    let requests = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "smoke-test", "version": "1.0" }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "mail_accounts", "arguments": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "ping" }),
+        json!({ "jsonrpc": "2.0", "id": 5, "method": "resources/list" }),
+    ];
+    let input = requests
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+
+    let mut child = Command::new(BIN)
+        .args(["--config", config.to_str().unwrap(), "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn letterloom mcp");
+    {
+        let mut stdin = child.stdin.take().expect("stdin piped");
+        stdin.write_all(input.as_bytes()).unwrap();
+    }
+    let output = child.wait_with_output().expect("wait for mcp server");
+
+    assert!(
+        output.status.success(),
+        "server exited with {:?}, stderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("MCP server ready"), "stderr: {stderr}");
+
+    let stdout = String::from_utf8(output.stdout).expect("stdout must be UTF-8");
+    let responses: Vec<Value> = stdout
+        .lines()
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("non-JSON stdout line: {line:?} ({e})"))
+        })
+        .collect();
+    assert_eq!(
+        responses.len(),
+        5,
+        "initialized notification must not be answered"
+    );
+
+    assert_eq!(responses[0]["id"], 1);
+    assert_eq!(responses[0]["result"]["protocolVersion"], "2024-11-05");
+    assert_eq!(responses[0]["result"]["serverInfo"]["name"], "letterloom");
+    assert!(responses[0]["result"]["capabilities"]["tools"].is_object());
+
+    assert_eq!(responses[1]["id"], 2);
+    let names: Vec<&str> = responses[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["mail_list", "mail_search", "mail_get", "mail_accounts"]
+    );
+
+    assert_eq!(responses[2]["id"], 3);
+    let accounts_text = responses[2]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(!accounts_text.to_lowercase().contains("password"));
+    let accounts: Value = serde_json::from_str(accounts_text).unwrap();
+    assert_eq!(accounts["count"], 1);
+    assert_eq!(accounts["accounts"][0]["name"], "personal");
+    assert_eq!(accounts["accounts"][0]["indexed_messages"], 0);
+
+    assert_eq!(responses[3]["id"], 4);
+    assert_eq!(responses[3]["result"], json!({}));
+
+    assert_eq!(responses[4]["id"], 5);
+    assert_eq!(responses[4]["error"]["code"], -32601);
+}
+
+#[test]
+fn account_list_prints_config_without_password_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path());
+    let output = Command::new(BIN)
+        .args(["--config", config.to_str().unwrap(), "account", "list"])
+        .env("LETTERLOOM_SMOKE_SECRET", "super-secret-value-123")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("personal"));
+    assert!(stdout.contains("me@example.com"));
+    assert!(stdout.contains("imap.example.com"));
+    assert!(stdout.contains("smtp.example.com"));
+    assert!(!stdout.contains("super-secret-value-123"));
+    assert!(!stdout.to_lowercase().contains("password"));
+}
+
+#[test]
+fn show_missing_message_and_unknown_account_fail_with_clear_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path());
+    let config_arg = config.to_str().unwrap();
+
+    let output = Command::new(BIN)
+        .args(["--config", config_arg, "show", "123"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("message 123 not found"), "stderr: {stderr}");
+
+    let output = Command::new(BIN)
+        .args([
+            "--config",
+            config_arg,
+            "sync",
+            "--account",
+            "does-not-exist",
+        ])
+        .env_remove("LETTERLOOM_SMOKE_SECRET")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("does-not-exist"), "stderr: {stderr}");
+    assert!(stderr.contains("personal"), "stderr: {stderr}");
+}
+
+#[test]
+fn send_dry_run_prints_message_and_needs_no_password_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path());
+    let output = Command::new(BIN)
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "send",
+            "--account",
+            "personal",
+            "--to",
+            "alice@example.com",
+            "--subject",
+            "Dry run",
+            "--body",
+            "Hello from the smoke test",
+            "--dry-run",
+        ])
+        .env_remove("LETTERLOOM_SMOKE_SECRET")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("From: me@example.com"));
+    assert!(stdout.contains("To: alice@example.com"));
+    assert!(stdout.contains("Subject: Dry run"));
+    assert!(stdout.contains("Hello from the smoke test"));
+}
+
+#[test]
+fn list_search_and_show_work_on_an_indexed_database() {
+    use letterloom::config::Config;
+    use letterloom::db::{Database, NewAttachment, NewMessage};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = write_config(dir.path());
+    let config = Config::load(&config_path).unwrap();
+    let db_path = config.database_path(&config_path);
+
+    let message_id = {
+        let mut db = Database::open(&db_path).unwrap();
+        let account_id = db.upsert_account(&config.accounts[0]).unwrap();
+        let folder = db.get_or_create_folder(account_id, "INBOX").unwrap();
+        let message = NewMessage {
+            account_id,
+            folder_id: folder.id,
+            uid: 7,
+            message_id: Some("<m7@example.com>".to_string()),
+            subject: "Quarterly budget".to_string(),
+            from_addr: "alice@example.com".to_string(),
+            from_name: Some("Alice".to_string()),
+            to_addrs: "me@example.com".to_string(),
+            cc_addrs: String::new(),
+            date: "2025-04-17T09:12:00Z".to_string(),
+            flags: "\\Seen".to_string(),
+            body_text: "The forecast is ready for review.".to_string(),
+            body_html: Some(
+                "<p>The forecast is ready for review.</p><script>alert('xss')</script>".to_string(),
+            ),
+            attachments: vec![NewAttachment {
+                filename: "report.pdf".to_string(),
+                content_type: "application/pdf".to_string(),
+                size: 2048,
+            }],
+        };
+        db.upsert_message(&message).unwrap()
+    };
+    let config_arg = config_path.to_str().unwrap();
+
+    let output = Command::new(BIN)
+        .args(["--config", config_arg, "list", "--account", "personal"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.starts_with("ID\tDATE\tFROM\tSUBJECT\n"));
+    assert!(stdout.contains(&format!(
+        "{message_id}\t2025-04-17T09:12:00Z\tAlice <alice@example.com>\tQuarterly budget"
+    )));
+
+    let output = Command::new(BIN)
+        .args(["--config", config_arg, "search", "forecast"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.starts_with("ID\tDATE\tFROM\tSUBJECT\tSNIPPET\n"));
+    assert!(stdout.contains("Quarterly budget"));
+    assert!(stdout.contains("[forecast]"));
+
+    let output = Command::new(BIN)
+        .args(["--config", config_arg, "show", &message_id.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Message-ID: <m7@example.com>"));
+    assert!(stdout.contains("From: Alice <alice@example.com>"));
+    assert!(stdout.contains("Attachments: 1"));
+    assert!(stdout.contains("  - report.pdf (application/pdf, 2048 bytes)"));
+    assert!(stdout.contains("The forecast is ready for review."));
+    assert!(!stdout.contains("<script"));
+    assert!(!stdout.contains("alert('xss')"));
+
+    let output = Command::new(BIN)
+        .args(["--config", config_arg, "search", "nomatchhere"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.lines().count(), 1);
+    assert!(stdout.starts_with("ID\tDATE\tFROM\tSUBJECT\tSNIPPET"));
+}
+
+#[test]
+fn help_and_version_work() {
+    let output = Command::new(BIN).arg("--help").output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for command in ["account", "sync", "list", "search", "show", "send", "mcp"] {
+        assert!(stdout.contains(command), "help should mention {command}");
+    }
+    let output = Command::new(BIN).arg("--version").output().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains(env!("CARGO_PKG_VERSION")));
+}

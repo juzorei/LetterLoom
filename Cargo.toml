@@ -1,0 +1,43 @@
+[package]
+name = "letterloom"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Local-first email core with IMAP sync, SMTP sending, SQLite FTS5 search and an MCP stdio server for AI agents"
+license = "AGPL-3.0-only"
+readme = "README.md"
+publish = false
+
+[lib]
+name = "letterloom"
+path = "src/lib.rs"
+
+[[bin]]
+name = "letterloom"
+path = "src/main.rs"
+
+[dependencies]
+ammonia = "4.2"
+anyhow = "1.0"
+async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.5", features = ["derive"] }
+futures-util = "0.3"
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls-tls", "hostname"] }
+mail-parser = { version = "0.11", features = ["full_encoding"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.40", features = ["rt", "net", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+toml = "0.8"
+tracing = "0.1"
+webpki-roots = "1.0"
+
+[dev-dependencies]
+tempfile = "3.15"
+
+[profile.release]
+lto = "thin"
+strip = true

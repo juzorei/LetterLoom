@@ -1,0 +1,21 @@
+# Local build output
+/target/
+
+# Local databases and mail data (may contain private mail)
+/data/
+*.db
+*.db-wal
+*.db-shm
+
+# Local configuration and secrets
+letterloom.toml
+.env
+.env.*
+
+# Editors and OS files
+.idea/
+.vscode/
+*.swp
+*.rs.bk
+Thumbs.db
+.DS_Store

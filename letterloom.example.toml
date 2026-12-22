@@ -1,0 +1,30 @@
+# Copy this file to letterloom.toml and edit the values.
+# Passwords are NEVER stored here: only the name of an environment variable.
+
+database = "data/letterloom.db"   # relative to this file's directory, or an absolute path
+
+[[accounts]]
+name = "personal"                               # unique name used by --account and MCP filters
+email = "me@example.com"                        # sender/recipient address of the account
+imap_host = "imap.example.com"
+imap_port = 993                                 # IMAP over implicit TLS
+imap_tls = true                                 # LetterLoom 1.0 supports only TLS for IMAP
+smtp_host = "smtp.example.com"
+smtp_port = 465                                 # 465 = implicit TLS; 587/other = STARTTLS
+smtp_tls = true                                 # false is only allowed for loopback relays
+username = "me@example.com"
+password_env = "LETTERLOOM_PERSONAL_PASSWORD"   # export this variable before sync/send
+folders = ["INBOX"]                             # folders synced by default (override with --folder)
+
+# [[accounts]]
+# name = "work"
+# email = "work@example.org"
+# imap_host = "imap.example.org"
+# imap_port = 993
+# imap_tls = true
+# smtp_host = "smtp.example.org"
+# smtp_port = 587
+# smtp_tls = true
+# username = "work@example.org"
+# password_env = "LETTERLOOM_WORK_PASSWORD"
+# folders = ["INBOX", "Sent", "Archive"]
