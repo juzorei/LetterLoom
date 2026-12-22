@@ -1,5 +1,6 @@
 # Copy this file to letterloom.toml and edit the values.
-# Passwords are NEVER stored here: only the name of an environment variable.
+# Secrets are NEVER stored here: only the names of environment variables.
+# Accounts authenticate with password_env or an [accounts.oauth2] block.
 
 database = "data/letterloom.db"   # relative to this file's directory, or an absolute path
 
@@ -28,3 +29,24 @@ folders = ["INBOX"]                             # folders synced by default (ove
 # username = "work@example.org"
 # password_env = "LETTERLOOM_WORK_PASSWORD"
 # folders = ["INBOX", "Sent", "Archive"]
+
+# OAuth2 / XOAUTH2 account example: password_env can be omitted when an
+# [accounts.oauth2] block is present.
+# [[accounts]]
+# name = "gmail"
+# email = "me@gmail.com"
+# imap_host = "imap.gmail.com"
+# imap_port = 993
+# imap_tls = true
+# smtp_host = "smtp.gmail.com"
+# smtp_port = 465
+# smtp_tls = true
+# username = "me@gmail.com"
+# folders = ["INBOX"]
+#
+# [accounts.oauth2]
+# access_token_env = "GMAIL_ACCESS_TOKEN"           # optional if refresh flow is used
+# refresh_token_env = "GMAIL_REFRESH_TOKEN"         # optional
+# client_id_env = "GMAIL_CLIENT_ID"                 # required for refresh
+# client_secret_env = "GMAIL_CLIENT_SECRET"         # optional (public clients may omit)
+# token_url = "https://oauth2.googleapis.com/token" # required for refresh
