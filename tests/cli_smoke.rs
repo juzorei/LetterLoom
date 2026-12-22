@@ -119,7 +119,14 @@ fn mcp_stdio_roundtrip_emits_only_json_rpc_on_stdout() {
         .collect();
     assert_eq!(
         names,
-        vec!["mail_list", "mail_search", "mail_get", "mail_accounts"]
+        vec![
+            "mail_list",
+            "mail_search",
+            "mail_get",
+            "mail_accounts",
+            "mail_folders",
+            "mail_stats"
+        ]
     );
 
     assert_eq!(responses[2]["id"], 3);
@@ -339,6 +346,297 @@ fn list_search_and_show_work_on_an_indexed_database() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(stdout.lines().count(), 1);
     assert!(stdout.starts_with("ID\tDATE\tFROM\tSUBJECT\tSNIPPET"));
+}
+
+#[test]
+fn stats_mark_delete_doctor_and_json_output_work() {
+    use letterloom::config::Config;
+    use letterloom::db::{Database, NewAttachment, NewMessage};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = write_config(dir.path());
+    let config = Config::load(&config_path).unwrap();
+    let db_path = config.database_path(&config_path);
+
+    let message_id = {
+        let mut db = Database::open(&db_path).unwrap();
+        let account_id = db.upsert_account(&config.accounts[0]).unwrap();
+        let folder = db.get_or_create_folder(account_id, "INBOX").unwrap();
+        let message = NewMessage {
+            account_id,
+            folder_id: folder.id,
+            uid: 7,
+            message_id: Some("<m7@example.com>".to_string()),
+            subject: "Quarterly budget".to_string(),
+            from_addr: "alice@example.com".to_string(),
+            from_name: Some("Alice".to_string()),
+            to_addrs: "me@example.com".to_string(),
+            cc_addrs: String::new(),
+            date: "2025-04-17T09:12:00Z".to_string(),
+            flags: String::new(),
+            body_text: "The forecast is ready for review.".to_string(),
+            body_html: None,
+            attachments: vec![NewAttachment {
+                filename: "report.pdf".to_string(),
+                content_type: "application/pdf".to_string(),
+                size: 7,
+                data: b"PDFDATA".to_vec(),
+            }],
+        };
+        db.upsert_message(&message).unwrap()
+    };
+    let config_arg = config_path.to_str().unwrap();
+
+    // Global --json works before and after the subcommand.
+    let output = Command::new(BIN)
+        .args(["--config", config_arg, "--json", "list", "--unread"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let listed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(listed["count"], 1);
+    assert_eq!(listed["messages"][0]["id"], message_id);
+    assert_eq!(listed["messages"][0]["subject"], "Quarterly budget");
+
+    let output = Command::new(BIN)
+        .args([
+            "--config",
+            config_arg,
+            "list",
+            "--json",
+            "--from",
+            "ALICE",
+            "--subject",
+            "budget",
+            "--since",
+            "2025-04-17",
+            "--before",
+            "2025-04-18",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let listed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(listed["count"], 1);
+
+    let output = Command::new(BIN)
+        .args([
+            "--config",
+            config_arg,
+            "--json",
+            "search",
+            "forecast",
+            "--account",
+            "personal",
+            "--folder",
+            "inbox",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let searched: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(searched["count"], 1);
+
+    let output = Command::new(BIN)
+        .args([
+            "--config",
+            config_arg,
+            "--json",
+            "show",
+            &message_id.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let shown: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(shown["id"], message_id);
+    assert!(!shown["body_text"].as_str().unwrap().contains("<script"));
+    assert_eq!(shown["attachments"][0]["filename"], "report.pdf");
+
+    let output = Command::new(BIN)
+        .args([
+            "--config", config_arg, "--json", "stats", "--folder", "inbox",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stats: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stats["total_messages"], 1);
+    assert_eq!(stats["unread_messages"], 1);
+    assert_eq!(stats["total_attachments"], 1);
+    assert_eq!(stats["attachment_bytes"], 7);
+
+    let output = Command::new(BIN)
+        .args([
+            "--config",
+            config_arg,
+            "--json",
+            "mark",
+            &message_id.to_string(),
+            "seen",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let marked: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(marked["flags"], "\\Seen");
+
+    let output = Command::new(BIN)
+        .args([
+            "--config",
+            config_arg,
+            "--json",
+            "mark",
+            &message_id.to_string(),
+            "flagged",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let marked: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(marked["flags"], "\\Seen \\Flagged");
+
+    let output = Command::new(BIN)
+        .args(["--config", config_arg, "--json", "stats"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stats: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stats["unread_messages"], 0);
+
+    let output = Command::new(BIN)
+        .args(["--config", config_arg, "delete", &message_id.to_string()])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--yes"), "stderr: {stderr}");
+
+    let output = Command::new(BIN)
+        .args([
+            "--config",
+            config_arg,
+            "--json",
+            "delete",
+            &message_id.to_string(),
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let deleted: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(deleted["status"], "deleted");
+    assert_eq!(deleted["scope"], "local");
+
+    let output = Command::new(BIN)
+        .args(["--config", config_arg, "list"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).lines().count(), 1);
+
+    let output = Command::new(BIN)
+        .args(["--config", config_arg, "--json", "doctor"])
+        .env_remove("LETTERLOOM_SMOKE_SECRET")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let doctor: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doctor["status"], "warnings");
+    assert_eq!(doctor["database"]["integrity"], "ok");
+    assert_eq!(doctor["accounts"][0]["credential_ready"], false);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("super-secret"));
+
+    let output = Command::new(BIN)
+        .args(["--config", config_arg, "--json", "doctor"])
+        .env("LETTERLOOM_SMOKE_SECRET", "super-secret-value")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let doctor: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doctor["status"], "ok");
+    assert_eq!(doctor["accounts"][0]["credential_ready"], true);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("super-secret-value"));
+}
+
+#[test]
+fn send_dry_run_with_attachments_cc_bcc_and_reply_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path());
+    let attachment = dir.path().join("notes.txt");
+    fs::write(&attachment, b"attachment contents").unwrap();
+    let output = Command::new(BIN)
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "send",
+            "--account",
+            "personal",
+            "--to",
+            "alice@example.com",
+            "--cc",
+            "bob@example.com,carol@example.com",
+            "--bcc",
+            "hidden@example.com",
+            "--reply-to",
+            "reply@example.com",
+            "--subject",
+            "Report",
+            "--body",
+            "See attached",
+            "--attachment",
+            attachment.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .env_remove("LETTERLOOM_SMOKE_SECRET")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Cc: bob@example.com, carol@example.com"));
+    assert!(stdout.contains("Bcc: hidden@example.com"));
+    assert!(stdout.contains("Reply-To: reply@example.com"));
+    assert!(stdout.contains("multipart/mixed"));
+    assert!(stdout.contains("attachment 1: notes.txt (text/plain, 19 bytes)"));
+
+    let missing = Command::new(BIN)
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "send",
+            "--account",
+            "personal",
+            "--to",
+            "alice@example.com",
+            "--subject",
+            "Report",
+            "--body",
+            "See attached",
+            "--attachment",
+            "does-not-exist.bin",
+            "--dry-run",
+        ])
+        .env_remove("LETTERLOOM_SMOKE_SECRET")
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("failed to read attachment"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]
@@ -624,7 +922,8 @@ fn help_and_version_work() {
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     for command in [
-        "account", "sync", "list", "search", "show", "download", "export", "send", "mcp",
+        "account", "sync", "list", "search", "show", "download", "export", "stats", "mark",
+        "delete", "doctor", "send", "mcp",
     ] {
         assert!(stdout.contains(command), "help should mention {command}");
     }

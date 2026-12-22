@@ -2,8 +2,8 @@
 //!
 //! Transport: newline-delimited JSON-RPC 2.0 on stdin/stdout. Diagnostics go to
 //! stderr only. The 1.0 tool surface is read-only: `mail_list`, `mail_search`,
-//! `mail_get` and `mail_accounts`. Sending mail from MCP is deliberately not
-//! exposed in 1.0.
+//! `mail_get`, `mail_accounts`, `mail_folders` and `mail_stats`. Sending mail
+//! from MCP is deliberately not exposed in 1.0.
 
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::Path;
@@ -30,7 +30,8 @@ const LIST_MAX_LIMIT: usize = 500;
 const SEARCH_DEFAULT_LIMIT: usize = 20;
 const SEARCH_MAX_LIMIT: usize = 200;
 
-const KNOWN_TOOLS: &str = "mail_list, mail_search, mail_get, mail_accounts";
+const KNOWN_TOOLS: &str =
+    "mail_list, mail_search, mail_get, mail_accounts, mail_folders, mail_stats";
 
 struct RpcError {
     code: i64,
@@ -164,7 +165,7 @@ impl<'a> McpServer<'a> {
                 "name": SERVER_NAME,
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "LetterLoom provides read-only access to a local email archive (SQLite + FTS5). Sync mail separately with `letterloom sync`. Search covers subject, sender, recipients and plain-text body; use quotes for phrases and a trailing * for prefix matching. HTML is sanitized before being returned and attachments are metadata only."
+            "instructions": "LetterLoom provides read-only access to a local email archive (SQLite + FTS5). Sync mail separately with `letterloom sync`. Tools: mail_list, mail_search, mail_get, mail_accounts, mail_folders and mail_stats. Search covers subject, sender, recipients and plain-text body; use quotes for phrases and a trailing * for prefix matching. HTML is sanitized before being returned and attachments are metadata only."
         })
     }
 
@@ -189,6 +190,8 @@ impl<'a> McpServer<'a> {
             "mail_search" => self.tool_mail_search(&args),
             "mail_get" => self.tool_mail_get(&args),
             "mail_accounts" => self.tool_mail_accounts(&args),
+            "mail_folders" => self.tool_mail_folders(&args),
+            "mail_stats" => self.tool_mail_stats(&args),
             other => Err(format!(
                 "Unknown tool '{other}'. Available tools: {KNOWN_TOOLS}."
             )),
@@ -278,6 +281,45 @@ impl<'a> McpServer<'a> {
             .map_err(db_error)?
             .ok_or_else(|| format!("Message {id} not found"))?;
         to_pretty_json(&message_to_json(&message))
+    }
+
+    fn tool_mail_folders(&mut self, args: &Value) -> std::result::Result<String, String> {
+        let map = args_object(args)?;
+        reject_unknown_keys(map, &["account", "folder"])?;
+        let account = optional_string(map, "account")?;
+        let folder = optional_string(map, "folder")?;
+        let stats = self
+            .db
+            .stats(account.as_deref(), folder.as_deref())
+            .map_err(db_error)?;
+        to_pretty_json(&json!({
+            "count": stats.folders.len(),
+            "folders": stats.folders
+        }))
+    }
+
+    fn tool_mail_stats(&mut self, args: &Value) -> std::result::Result<String, String> {
+        let map = args_object(args)?;
+        reject_unknown_keys(map, &["account", "folder"])?;
+        let account = optional_string(map, "account")?;
+        let folder = optional_string(map, "folder")?;
+        let stats = self
+            .db
+            .stats(account.as_deref(), folder.as_deref())
+            .map_err(db_error)?;
+        to_pretty_json(&json!({
+            "filters": {
+                "account": account,
+                "folder": folder
+            },
+            "total_messages": stats.total_messages,
+            "unread_messages": stats.unread_messages,
+            "messages_with_attachments": stats.messages_with_attachments,
+            "total_attachments": stats.total_attachments,
+            "body_bytes": stats.body_bytes,
+            "attachment_bytes": stats.attachment_bytes,
+            "folders": stats.folders
+        }))
     }
 
     fn tool_mail_accounts(&mut self, args: &Value) -> std::result::Result<String, String> {
@@ -540,6 +582,44 @@ fn tool_definitions() -> Value {
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "mail_folders",
+            "description": "List indexed folders with per-folder message counts, unread counts, attachment counts and stored byte sizes. Optionally filter by exact account name and folder name. Read-only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "account": {
+                        "type": "string",
+                        "description": "Exact account name from letterloom.toml."
+                    },
+                    "folder": {
+                        "type": "string",
+                        "description": "Folder name, for example \"INBOX\" (case-insensitive)."
+                    }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "mail_stats",
+            "description": "Return aggregate mailbox statistics for indexed messages: total and unread messages, messages with attachments, attachment count, stored body and attachment byte totals, plus per-folder breakdown. Optionally filter by exact account name and folder name. Read-only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "account": {
+                        "type": "string",
+                        "description": "Exact account name from letterloom.toml."
+                    },
+                    "folder": {
+                        "type": "string",
+                        "description": "Folder name, for example \"INBOX\" (case-insensitive)."
+                    }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
         }
     ])
 }
@@ -791,7 +871,14 @@ folders = ["INBOX", "Archive"]
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
-            vec!["mail_list", "mail_search", "mail_get", "mail_accounts"]
+            vec![
+                "mail_list",
+                "mail_search",
+                "mail_get",
+                "mail_accounts",
+                "mail_folders",
+                "mail_stats"
+            ]
         );
         assert!(!names.contains(&"mail_send"));
 
@@ -1038,5 +1125,41 @@ folders = ["INBOX", "Archive"]
         assert!(b["result"].get("isError").is_none());
         let payload: Value = serde_json::from_str(&tool_text(&b)).unwrap();
         assert_eq!(payload["count"], 1);
+    }
+
+    #[test]
+    fn mail_folders_and_stats_report_counts_without_content() {
+        let config = test_config();
+        let mut db = seeded_db(&config);
+        let mut server = McpServer::new(&config, &mut db);
+
+        let folders = call_tool(&mut server, "mail_folders", json!({}));
+        assert!(folders["result"].get("isError").is_none());
+        let payload: Value = serde_json::from_str(&tool_text(&folders)).unwrap();
+        assert_eq!(payload["count"], 2);
+        let inbox = payload["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|folder| folder["folder"] == "INBOX")
+            .unwrap();
+        assert_eq!(inbox["total_messages"], 1);
+        assert_eq!(inbox["unread_messages"], 0);
+        assert_eq!(inbox["messages_with_attachments"], 1);
+        assert_eq!(inbox["total_attachments"], 1);
+        assert!(inbox.get("body_text").is_none());
+
+        let stats = call_tool(&mut server, "mail_stats", json!({"folder": "inbox"}));
+        assert!(stats["result"].get("isError").is_none());
+        let payload: Value = serde_json::from_str(&tool_text(&stats)).unwrap();
+        assert_eq!(payload["filters"]["folder"], "inbox");
+        assert_eq!(payload["total_messages"], 1);
+        assert_eq!(payload["unread_messages"], 0);
+        assert_eq!(payload["total_attachments"], 1);
+        assert_eq!(payload["attachment_bytes"], 1234);
+        assert_eq!(payload["folders"].as_array().unwrap().len(), 1);
+
+        let invalid = call_tool(&mut server, "mail_stats", json!({"bogus": 1}));
+        assert_eq!(invalid["result"]["isError"], true);
     }
 }

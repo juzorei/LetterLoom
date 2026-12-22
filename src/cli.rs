@@ -13,7 +13,7 @@ use crate::export::{render_export, ExportFormat};
 use crate::imap_sync::{select_accounts, sync_account};
 use crate::mcp;
 use crate::sanitize::{html_to_text, sanitize_html};
-use crate::smtp_send::{prepare, send_prepared, SendRequest};
+use crate::smtp_send::{prepare, send_prepared, OutgoingAttachment, SendRequest};
 
 /// Local-first email core with IMAP sync, SMTP sending, SQLite FTS5 search
 /// and a read-only MCP stdio server for AI agents.
@@ -56,6 +56,14 @@ pub enum Command {
     Download(DownloadArgs),
     /// Export indexed messages as mbox or JSON Lines.
     Export(ExportArgs),
+    /// Show mailbox statistics for indexed messages.
+    Stats(StatsArgs),
+    /// Change a local message flag (local database only; no server changes).
+    Mark(MarkArgs),
+    /// Delete a message from the local database only (never touches the server).
+    Delete(DeleteArgs),
+    /// Check configuration, credentials availability and database integrity.
+    Doctor(DoctorArgs),
     /// Send a message via SMTP.
     Send(SendArgs),
     /// Run the MCP stdio server (read-only tools).
@@ -162,6 +170,47 @@ pub struct ExportArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct StatsArgs {
+    /// Only include this account.
+    #[arg(long, value_name = "NAME")]
+    pub account: Option<String>,
+    /// Only include this folder.
+    #[arg(long, value_name = "FOLDER")]
+    pub folder: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum MarkState {
+    Seen,
+    Unseen,
+    Flagged,
+    Unflagged,
+}
+
+#[derive(Debug, Args)]
+pub struct MarkArgs {
+    /// Local message id (from list or search).
+    #[arg(value_name = "ID", value_parser = parse_positive_id)]
+    pub id: i64,
+    /// Flag state to set.
+    #[arg(value_enum)]
+    pub state: MarkState,
+}
+
+#[derive(Debug, Args)]
+pub struct DeleteArgs {
+    /// Local message id (from list or search).
+    #[arg(value_name = "ID", value_parser = parse_positive_id)]
+    pub id: i64,
+    /// Confirm local deletion. Never deletes from the mail server.
+    #[arg(long)]
+    pub yes: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {}
+
+#[derive(Debug, Args)]
 pub struct SendArgs {
     /// Account name from the config file.
     #[arg(long, value_name = "NAME")]
@@ -175,6 +224,25 @@ pub struct SendArgs {
         action = clap::ArgAction::Append
     )]
     pub to: Vec<String>,
+    /// Cc recipient address(es). Repeat the flag or separate with commas.
+    #[arg(
+        long = "cc",
+        value_name = "ADDRESS",
+        value_delimiter = ',',
+        action = clap::ArgAction::Append
+    )]
+    pub cc: Vec<String>,
+    /// Bcc recipient address(es). Repeat the flag or separate with commas.
+    #[arg(
+        long = "bcc",
+        value_name = "ADDRESS",
+        value_delimiter = ',',
+        action = clap::ArgAction::Append
+    )]
+    pub bcc: Vec<String>,
+    /// Reply-To address.
+    #[arg(long, value_name = "ADDRESS")]
+    pub reply_to: Option<String>,
     /// Message subject.
     #[arg(long, value_name = "TEXT")]
     pub subject: String,
@@ -184,6 +252,9 @@ pub struct SendArgs {
     /// Optional HTML file; sent as a multipart/alternative HTML part.
     #[arg(long, value_name = "FILE")]
     pub html: Option<PathBuf>,
+    /// Attach a file (repeatable). Maximum 25 MiB per file.
+    #[arg(long = "attachment", value_name = "FILE", action = clap::ArgAction::Append)]
+    pub attachments: Vec<PathBuf>,
     /// Print the prepared message without connecting to SMTP or reading the password.
     #[arg(long)]
     pub dry_run: bool,
@@ -253,6 +324,10 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Show(args) => cmd_show(&db_path, args, json),
         Command::Download(args) => cmd_download(&db_path, args),
         Command::Export(args) => cmd_export(&db_path, args),
+        Command::Stats(args) => cmd_stats(&db_path, args, json),
+        Command::Mark(args) => cmd_mark(&db_path, args, json),
+        Command::Delete(args) => cmd_delete(&db_path, args, json),
+        Command::Doctor(args) => cmd_doctor(&config, &cli.config, &db_path, args, json),
         Command::Send(args) => cmd_send(&config, args),
         Command::Mcp => mcp::serve_stdio(&config, &db_path),
     }
@@ -649,6 +724,348 @@ pub fn render_message(message: &MessageDetail) -> String {
     out
 }
 
+fn cmd_stats(db_path: &Path, args: StatsArgs, json: bool) -> Result<()> {
+    if args
+        .folder
+        .as_deref()
+        .is_some_and(|folder| folder.trim().is_empty())
+    {
+        bail!("--folder must not be empty");
+    }
+    let db = Database::open(db_path)?;
+    let stats = db.stats(args.account.as_deref(), args.folder.as_deref())?;
+    if json {
+        return print_json(&stats);
+    }
+    println!("Messages: {}", stats.total_messages);
+    println!("Unread: {}", stats.unread_messages);
+    println!(
+        "Messages with attachments: {}",
+        stats.messages_with_attachments
+    );
+    println!("Attachments: {}", stats.total_attachments);
+    println!("Body bytes: {}", stats.body_bytes);
+    println!("Attachment bytes: {}", stats.attachment_bytes);
+    if !stats.folders.is_empty() {
+        println!();
+        println!(
+            "ACCOUNT\tFOLDER\tMESSAGES\tUNREAD\tWITH_ATTACHMENTS\tATTACHMENTS\tBODY_BYTES\tATTACHMENT_BYTES"
+        );
+        for folder in &stats.folders {
+            println!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                folder.account,
+                folder.folder,
+                folder.total_messages,
+                folder.unread_messages,
+                folder.messages_with_attachments,
+                folder.total_attachments,
+                folder.body_bytes,
+                folder.attachment_bytes
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_mark(db_path: &Path, args: MarkArgs, json: bool) -> Result<()> {
+    let (flag, enabled, state) = match args.state {
+        MarkState::Seen => ("\\Seen", true, "seen"),
+        MarkState::Unseen => ("\\Seen", false, "unseen"),
+        MarkState::Flagged => ("\\Flagged", true, "flagged"),
+        MarkState::Unflagged => ("\\Flagged", false, "unflagged"),
+    };
+    let mut db = Database::open(db_path)?;
+    let Some(flags) = db.update_message_flags(args.id, flag, enabled)? else {
+        bail!("message {} not found", args.id);
+    };
+    if json {
+        return print_json(&serde_json::json!({
+            "id": args.id,
+            "state": state,
+            "flags": flags,
+        }));
+    }
+    println!("message {}: flags = {}", args.id, flags);
+    Ok(())
+}
+
+fn cmd_delete(db_path: &Path, args: DeleteArgs, json: bool) -> Result<()> {
+    if !args.yes {
+        bail!(
+            "--yes is required to delete local message {}; this removes the local SQLite row only and never changes the server mailbox",
+            args.id
+        );
+    }
+    let mut db = Database::open(db_path)?;
+    if !db.delete_message_by_id(args.id)? {
+        bail!("message {} not found", args.id);
+    }
+    if json {
+        return print_json(&serde_json::json!({
+            "id": args.id,
+            "status": "deleted",
+            "scope": "local",
+        }));
+    }
+    println!(
+        "deleted local message {} (server mailbox unchanged)",
+        args.id
+    );
+    Ok(())
+}
+
+fn env_ready(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty()
+        && std::env::var(name)
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false)
+}
+
+fn cmd_doctor(
+    config: &Config,
+    config_path: &Path,
+    db_path: &Path,
+    _args: DoctorArgs,
+    json: bool,
+) -> Result<()> {
+    let mut problems: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let db_existed = db_path.exists();
+    let db = match Database::open(db_path) {
+        Ok(db) => Some(db),
+        Err(err) => {
+            problems.push(format!("database: {err:#}"));
+            None
+        }
+    };
+    let mut integrity: Option<String> = None;
+    let mut schema_version: Option<i64> = None;
+    if let Some(db) = &db {
+        match db.integrity_check() {
+            Ok(result) => {
+                if result != "ok" {
+                    problems.push(format!("SQLite integrity_check returned '{result}'"));
+                }
+                integrity = Some(result);
+            }
+            Err(err) => problems.push(format!("SQLite integrity check failed: {err:#}")),
+        }
+        match db.schema_version() {
+            Ok(version) => {
+                schema_version = Some(version);
+                if version != crate::db::SCHEMA_VERSION {
+                    problems.push(format!(
+                        "database schema version {version} does not match expected version {}",
+                        crate::db::SCHEMA_VERSION
+                    ));
+                }
+            }
+            Err(err) => problems.push(format!("could not read database schema version: {err:#}")),
+        }
+    }
+
+    let mut accounts_json: Vec<serde_json::Value> = Vec::new();
+    for account in &config.accounts {
+        let (auth_json, ready) = if let Some(oauth2) = &account.oauth2 {
+            let access_name = oauth2
+                .access_token_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            let refresh_name = oauth2
+                .refresh_token_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            let client_id_name = oauth2
+                .client_id_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            let client_secret_name = oauth2
+                .client_secret_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            let token_url_configured = oauth2
+                .token_url
+                .as_deref()
+                .map(|url| !url.trim().is_empty())
+                .unwrap_or(false);
+            let access_set = access_name.is_some_and(env_ready);
+            let refresh_set = refresh_name.is_some_and(env_ready);
+            let client_id_set = client_id_name.is_some_and(env_ready);
+            let client_secret_set = client_secret_name.map(env_ready);
+            let can_refresh = refresh_set
+                && client_id_set
+                && token_url_configured
+                && client_secret_set.unwrap_or(true);
+            let ready = access_set || can_refresh;
+            (
+                serde_json::json!({
+                    "kind": "oauth2",
+                    "access_token_env": access_name,
+                    "access_token_set": access_set,
+                    "refresh_token_env": refresh_name,
+                    "refresh_token_set": refresh_set,
+                    "client_id_env": client_id_name,
+                    "client_id_set": client_id_set,
+                    "client_secret_env": client_secret_name,
+                    "client_secret_set": client_secret_set,
+                    "token_url_configured": token_url_configured,
+                    "refresh_flow_ready": can_refresh,
+                }),
+                ready,
+            )
+        } else {
+            let password_env = account.password_env.trim();
+            let password_set = env_ready(password_env);
+            (
+                serde_json::json!({
+                    "kind": "password",
+                    "password_env": if password_env.is_empty() { None } else { Some(password_env) },
+                    "password_env_set": password_set,
+                }),
+                password_set,
+            )
+        };
+        if !ready {
+            warnings.push(format!(
+                "account '{}': credentials are not currently available from environment variables",
+                account.name
+            ));
+        }
+        let indexed = db
+            .as_ref()
+            .and_then(|db| db.account_message_count(&account.name).ok());
+        accounts_json.push(serde_json::json!({
+            "name": account.name,
+            "email": account.email,
+            "auth": auth_json,
+            "credential_ready": ready,
+            "indexed_messages": indexed,
+        }));
+    }
+
+    let status = if !problems.is_empty() {
+        "error"
+    } else if !warnings.is_empty() {
+        "warnings"
+    } else {
+        "ok"
+    };
+    let report = serde_json::json!({
+        "status": status,
+        "config": config_path.display().to_string(),
+        "database": {
+            "path": db_path.display().to_string(),
+            "existed_before_check": db_existed,
+            "integrity": integrity,
+            "schema_version": schema_version,
+            "expected_schema_version": crate::db::SCHEMA_VERSION,
+        },
+        "accounts": accounts_json,
+        "warnings": &warnings,
+        "problems": &problems,
+    });
+    if json {
+        print_json(&report)?;
+    } else {
+        println!("Status: {status}");
+        println!("Config: {}", config_path.display());
+        println!(
+            "Database: {} (existed={db_existed}, integrity={}, schema={:?}, expected={})",
+            db_path.display(),
+            integrity.as_deref().unwrap_or("unknown"),
+            schema_version,
+            crate::db::SCHEMA_VERSION
+        );
+        if config.accounts.is_empty() {
+            println!("Accounts: none configured");
+        } else {
+            println!("Accounts:");
+            for (account, item) in config.accounts.iter().zip(accounts_json.iter()) {
+                println!(
+                    "  - {} <{}>: kind={} credential_ready={} indexed_messages={}",
+                    account.name,
+                    account.email,
+                    item["auth"]["kind"].as_str().unwrap_or("unknown"),
+                    item["credential_ready"],
+                    item["indexed_messages"]
+                );
+            }
+        }
+        for warning in &warnings {
+            println!("warning: {warning}");
+        }
+        for problem in &problems {
+            println!("problem: {problem}");
+        }
+    }
+    if !problems.is_empty() {
+        bail!("doctor found {} problem(s)", problems.len());
+    }
+    Ok(())
+}
+
+const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+
+fn attachment_content_type(filename: &str) -> &'static str {
+    let extension = filename
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "txt" => "text/plain",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "zip" => "application/zip",
+        "html" | "htm" => "text/html",
+        _ => "application/octet-stream",
+    }
+}
+
+fn load_attachment(path: &Path) -> Result<OutgoingAttachment> {
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("failed to read attachment metadata '{}'", path.display()))?;
+    if !metadata.is_file() {
+        bail!("attachment '{}' is not a regular file", path.display());
+    }
+    if metadata.len() > MAX_ATTACHMENT_BYTES {
+        bail!(
+            "attachment '{}' is {} bytes; maximum allowed size is {} bytes (25 MiB)",
+            path.display(),
+            metadata.len(),
+            MAX_ATTACHMENT_BYTES
+        );
+    }
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "attachment path '{}' has no usable file name",
+                path.display()
+            )
+        })?
+        .to_string();
+    let data = fs::read(path).with_context(|| format!("failed to read '{}'", path.display()))?;
+    Ok(OutgoingAttachment {
+        content_type: attachment_content_type(&filename).to_string(),
+        filename,
+        data,
+    })
+}
+
 fn cmd_send(config: &Config, args: SendArgs) -> Result<()> {
     let Some(account) = config.account(&args.account) else {
         let available = config
@@ -676,11 +1093,21 @@ fn cmd_send(config: &Config, args: SendArgs) -> Result<()> {
         None => None,
     };
 
+    let attachments = args
+        .attachments
+        .iter()
+        .map(|path| load_attachment(path))
+        .collect::<Result<Vec<_>>>()?;
+
     let request = SendRequest {
         to: args.to,
+        cc: args.cc,
+        bcc: args.bcc,
+        reply_to: args.reply_to,
         subject: args.subject,
         body: args.body,
         html,
+        attachments,
     };
     let prepared = prepare(account, &request)?;
 

@@ -928,6 +928,127 @@ impl Database {
         Ok(deleted)
     }
 
+    /// Aggregated message, unread and attachment statistics per folder,
+    /// optionally filtered by exact account name and case-insensitive folder.
+    pub fn stats(&self, account: Option<&str>, folder: Option<&str>) -> Result<MailStats> {
+        let mut stmt = self.conn.prepare(
+            r#"SELECT a.name, f.name,
+                      COUNT(m.id),
+                      COALESCE(SUM(CASE WHEN m.id IS NOT NULL AND instr(lower(m.flags), '\seen') = 0 THEN 1 ELSE 0 END), 0),
+                      COALESCE(SUM(CASE WHEN m.has_attachments != 0 THEN 1 ELSE 0 END), 0),
+                      COALESCE(SUM((SELECT COUNT(*) FROM attachments att WHERE att.message_id = m.id)), 0),
+                      COALESCE(SUM(COALESCE(length(CAST(m.body_text AS BLOB)), 0)), 0),
+                      COALESCE(SUM((SELECT COALESCE(SUM(att.size), 0) FROM attachments att WHERE att.message_id = m.id)), 0)
+               FROM folders f
+               JOIN accounts a ON a.id = f.account_id
+               LEFT JOIN messages m ON m.folder_id = f.id
+               WHERE (?1 IS NULL OR a.name = ?1)
+                 AND (?2 IS NULL OR f.name = ?2 COLLATE NOCASE)
+               GROUP BY a.name, f.name
+               ORDER BY a.name COLLATE NOCASE, f.name COLLATE NOCASE"#,
+        )?;
+        let rows = stmt.query_map(params![account, folder], |row| {
+            Ok(FolderStats {
+                account: row.get(0)?,
+                folder: row.get(1)?,
+                total_messages: row.get(2)?,
+                unread_messages: row.get(3)?,
+                messages_with_attachments: row.get(4)?,
+                total_attachments: row.get(5)?,
+                body_bytes: row.get(6)?,
+                attachment_bytes: row.get(7)?,
+            })
+        })?;
+        let folders = rows
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("failed to compute mailbox statistics")?;
+        let mut totals = MailStats {
+            total_messages: 0,
+            unread_messages: 0,
+            messages_with_attachments: 0,
+            total_attachments: 0,
+            body_bytes: 0,
+            attachment_bytes: 0,
+            folders: Vec::new(),
+        };
+        for folder in &folders {
+            totals.total_messages += folder.total_messages;
+            totals.unread_messages += folder.unread_messages;
+            totals.messages_with_attachments += folder.messages_with_attachments;
+            totals.total_attachments += folder.total_attachments;
+            totals.body_bytes += folder.body_bytes;
+            totals.attachment_bytes += folder.attachment_bytes;
+        }
+        totals.folders = folders;
+        Ok(totals)
+    }
+
+    /// Adds or removes one local IMAP flag (for example `\Seen` or `\Flagged`)
+    /// on a message. Returns the new flags string, or `None` if the message
+    /// does not exist. This only updates the local SQLite row.
+    pub fn update_message_flags(
+        &mut self,
+        id: i64,
+        flag: &str,
+        enabled: bool,
+    ) -> Result<Option<String>> {
+        let flag = flag.trim();
+        if !flag.starts_with('\\') || flag.len() < 2 || flag.chars().any(char::is_whitespace) {
+            bail!("invalid IMAP flag '{flag}'");
+        }
+        let current: Option<String> = self
+            .conn
+            .query_row("SELECT flags FROM messages WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        let mut flags: Vec<String> = current
+            .split_whitespace()
+            .filter(|existing| !existing.eq_ignore_ascii_case(flag))
+            .map(str::to_string)
+            .collect();
+        if enabled {
+            flags.push(flag.to_string());
+        }
+        let updated = flags.join(" ");
+        self.conn.execute(
+            "UPDATE messages SET flags = ?1 WHERE id = ?2",
+            params![updated, id],
+        )?;
+        Ok(Some(updated))
+    }
+
+    /// Deletes one local message by local id, removing its FTS row and
+    /// cascading attachment rows. Returns `false` if the message does not
+    /// exist. This never changes the server mailbox.
+    pub fn delete_message_by_id(&mut self, id: i64) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let exists: Option<i64> = tx
+            .query_row("SELECT id FROM messages WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if exists.is_none() {
+            return Ok(false);
+        }
+        delete_message_from_fts(&tx, id)?;
+        tx.execute("DELETE FROM messages WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Runs SQLite `PRAGMA integrity_check` and returns the first result row.
+    pub fn integrity_check(&self) -> Result<String> {
+        let result: String = self
+            .conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .context("SQLite integrity check failed to run")?;
+        Ok(result)
+    }
+
     /// Return attachment metadata and contents by attachment id.
     pub fn attachment_content(&self, attachment_id: i64) -> Result<Option<AttachmentContent>> {
         let row = self
@@ -947,6 +1068,31 @@ impl Database {
             .optional()?;
         Ok(row)
     }
+}
+
+/// Per-folder message counts and byte totals.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct FolderStats {
+    pub account: String,
+    pub folder: String,
+    pub total_messages: i64,
+    pub unread_messages: i64,
+    pub messages_with_attachments: i64,
+    pub total_attachments: i64,
+    pub body_bytes: i64,
+    pub attachment_bytes: i64,
+}
+
+/// Aggregate mailbox statistics returned by `letterloom stats`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct MailStats {
+    pub total_messages: i64,
+    pub unread_messages: i64,
+    pub messages_with_attachments: i64,
+    pub total_attachments: i64,
+    pub body_bytes: i64,
+    pub attachment_bytes: i64,
+    pub folders: Vec<FolderStats>,
 }
 
 /// Maps a message row selected with the full column list to `MessageDetail`.
@@ -1858,5 +2004,204 @@ password_env = "LETTERLOOM_DB_TEST_PASSWORD"
             db.folder_message_flags(folder.id).unwrap(),
             vec![(6u32, "\\Seen".to_string())]
         );
+    }
+
+    #[test]
+    fn stats_reports_totals_and_folder_filters() {
+        let mut db = Database::open_in_memory().unwrap();
+        let (account_id, inbox) = seed(&mut db);
+        let archive = db.get_or_create_folder(account_id, "Archive").unwrap();
+        let work_id = db
+            .upsert_account(&account_cfg("work", "work@example.com"))
+            .unwrap();
+        let work_inbox = db.get_or_create_folder(work_id, "INBOX").unwrap();
+
+        let mut first = new_message(
+            account_id,
+            inbox.id,
+            1,
+            "2025-04-15T10:00:00+00:00",
+            "First",
+            "hello",
+        );
+        first.flags = String::new();
+        first.attachments.push(NewAttachment {
+            filename: "a.pdf".to_string(),
+            content_type: "application/pdf".to_string(),
+            size: 100,
+            data: vec![1, 2, 3],
+        });
+        db.upsert_message(&first).unwrap();
+        let mut second = new_message(
+            account_id,
+            inbox.id,
+            2,
+            "2025-04-16T10:00:00+00:00",
+            "Second",
+            "world!!",
+        );
+        second.attachments.push(NewAttachment {
+            filename: "b.txt".to_string(),
+            content_type: "text/plain".to_string(),
+            size: 25,
+            data: vec![1],
+        });
+        second.attachments.push(NewAttachment {
+            filename: "c.txt".to_string(),
+            content_type: "text/plain".to_string(),
+            size: 50,
+            data: vec![2],
+        });
+        db.upsert_message(&second).unwrap();
+        db.upsert_message(&new_message(
+            account_id,
+            archive.id,
+            1,
+            "2025-04-17T10:00:00+00:00",
+            "Archived",
+            "old",
+        ))
+        .unwrap();
+        db.upsert_message(&new_message(
+            work_id,
+            work_inbox.id,
+            1,
+            "2025-04-18T10:00:00+00:00",
+            "Work",
+            "task",
+        ))
+        .unwrap();
+
+        let all = db.stats(None, None).unwrap();
+        assert_eq!(all.total_messages, 4);
+        assert_eq!(all.unread_messages, 1);
+        assert_eq!(all.messages_with_attachments, 2);
+        assert_eq!(all.total_attachments, 3);
+        assert_eq!(all.attachment_bytes, 175);
+        assert_eq!(all.folders.len(), 3);
+        assert_eq!(
+            all.folders
+                .iter()
+                .map(|folder| (
+                    folder.account.as_str(),
+                    folder.folder.as_str(),
+                    folder.total_messages
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("personal", "Archive", 1),
+                ("personal", "INBOX", 2),
+                ("work", "INBOX", 1)
+            ]
+        );
+
+        let personal = db.stats(Some("personal"), None).unwrap();
+        assert_eq!(personal.total_messages, 3);
+        assert_eq!(personal.folders.len(), 2);
+        let inbox_stats = db.stats(Some("personal"), Some("inbox")).unwrap();
+        assert_eq!(inbox_stats.total_messages, 2);
+        assert_eq!(inbox_stats.unread_messages, 1);
+        assert_eq!(inbox_stats.total_attachments, 3);
+        assert_eq!(inbox_stats.folders.len(), 1);
+        assert_eq!(inbox_stats.folders[0].body_bytes, 5 + 7);
+
+        let empty = db.stats(Some("nobody"), None).unwrap();
+        assert_eq!(empty.total_messages, 0);
+        assert!(empty.folders.is_empty());
+    }
+
+    #[test]
+    fn update_message_flags_preserves_other_flags_and_reports_missing() {
+        let mut db = Database::open_in_memory().unwrap();
+        let (account_id, folder) = seed(&mut db);
+        let mut msg = new_message(
+            account_id,
+            folder.id,
+            1,
+            "2025-04-15T10:00:00+00:00",
+            "Flags",
+            "body",
+        );
+        msg.flags = "\\Seen \\Flagged".to_string();
+        let id = db.upsert_message(&msg).unwrap();
+
+        let flags = db
+            .update_message_flags(id, "\\Seen", false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(flags, "\\Flagged");
+        let flags = db
+            .update_message_flags(id, "\\Answered", true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(flags, "\\Flagged \\Answered");
+        let flags = db
+            .update_message_flags(id, "\\Flagged", true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(flags, "\\Answered \\Flagged");
+        assert_eq!(
+            db.get_message(id).unwrap().unwrap().flags,
+            "\\Answered \\Flagged"
+        );
+        assert!(db
+            .update_message_flags(999, "\\Seen", true)
+            .unwrap()
+            .is_none());
+        assert!(db.update_message_flags(id, "Seen", true).is_err());
+        assert!(db.update_message_flags(id, "\\Seen bad", true).is_err());
+    }
+
+    #[test]
+    fn delete_message_by_id_removes_fts_and_attachments_only() {
+        let mut db = Database::open_in_memory().unwrap();
+        let (account_id, folder) = seed(&mut db);
+        let mut msg = new_message(
+            account_id,
+            folder.id,
+            1,
+            "2025-04-15T10:00:00+00:00",
+            "Delete me",
+            "uniquedeletetoken",
+        );
+        msg.attachments.push(NewAttachment {
+            filename: "a.txt".to_string(),
+            content_type: "text/plain".to_string(),
+            size: 3,
+            data: b"abc".to_vec(),
+        });
+        let id = db.upsert_message(&msg).unwrap();
+        let kept = db
+            .upsert_message(&new_message(
+                account_id,
+                folder.id,
+                2,
+                "2025-04-16T10:00:00+00:00",
+                "Keep me",
+                "keep token",
+            ))
+            .unwrap();
+
+        assert!(db.delete_message_by_id(id).unwrap());
+        assert!(!db.delete_message_by_id(id).unwrap());
+        assert!(!db.delete_message_by_id(12345).unwrap());
+        assert!(db.get_message(id).unwrap().is_none());
+        assert!(db.get_message(kept).unwrap().is_some());
+        assert!(db
+            .search_messages("uniquedeletetoken", 20)
+            .unwrap()
+            .is_empty());
+        assert_eq!(db.search_messages("keep", 20).unwrap().len(), 1);
+        let attachments: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM attachments", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(attachments, 0);
+    }
+
+    #[test]
+    fn integrity_check_returns_ok() {
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(db.integrity_check().unwrap(), "ok");
     }
 }

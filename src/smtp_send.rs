@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use lettre::message::{header::ContentType, Mailbox, MultiPart};
+use lettre::message::{header::ContentType, Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::{Credentials, Mechanism, DEFAULT_MECHANISMS};
 use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{Message, SmtpTransport, Transport};
@@ -13,14 +13,26 @@ use crate::config::{AccountConfig, Credential};
 
 const SMTP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// File attachment loaded for an outgoing message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingAttachment {
+    pub filename: String,
+    pub content_type: String,
+    pub data: Vec<u8>,
+}
+
 /// User-supplied fields for an outgoing message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendRequest {
     pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub reply_to: Option<String>,
     pub subject: String,
     pub body: String,
     /// Optional HTML alternative. The plain-text `body` is always sent too.
     pub html: Option<String>,
+    pub attachments: Vec<OutgoingAttachment>,
 }
 
 /// A validated, fully built message ready to print (`--dry-run`) or send.
@@ -107,9 +119,29 @@ fn render_preview(account: &AccountConfig, req: &SendRequest) -> String {
     let mut out = String::new();
     out.push_str(&format!("From: {}\n", account.email));
     out.push_str(&format!("To: {}\n", req.to.join(", ")));
+    if !req.cc.is_empty() {
+        out.push_str(&format!("Cc: {}\n", req.cc.join(", ")));
+    }
+    if !req.bcc.is_empty() {
+        out.push_str(&format!("Bcc: {}\n", req.bcc.join(", ")));
+    }
+    if let Some(reply_to) = &req.reply_to {
+        out.push_str(&format!("Reply-To: {reply_to}\n"));
+    }
     out.push_str(&format!("Subject: {}\n", req.subject));
+    let has_attachments = !req.attachments.is_empty();
+    if has_attachments {
+        out.push_str(&format!(
+            "Content-Type: multipart/mixed; body + {} attachment(s)\n",
+            req.attachments.len()
+        ));
+    }
     if let Some(html) = &req.html {
-        out.push_str("Content-Type: multipart/alternative; text/plain + text/html\n");
+        if has_attachments {
+            out.push_str("Body: multipart/alternative; text/plain + text/html\n");
+        } else {
+            out.push_str("Content-Type: multipart/alternative; text/plain + text/html\n");
+        }
         out.push_str("\n--- text/plain ---\n");
         out.push_str(&req.body);
         if !req.body.ends_with('\n') {
@@ -121,13 +153,36 @@ fn render_preview(account: &AccountConfig, req: &SendRequest) -> String {
             out.push('\n');
         }
     } else {
-        out.push_str("Content-Type: text/plain; charset=utf-8\n\n");
+        if has_attachments {
+            out.push_str("Body: text/plain; charset=utf-8\n\n");
+        } else {
+            out.push_str("Content-Type: text/plain; charset=utf-8\n\n");
+        }
         out.push_str(&req.body);
         if !req.body.ends_with('\n') {
             out.push('\n');
         }
     }
+    for (index, attachment) in req.attachments.iter().enumerate() {
+        out.push_str(&format!(
+            "--- attachment {}: {} ({}, {} bytes) ---\n",
+            index + 1,
+            attachment.filename,
+            attachment.content_type,
+            attachment.data.len()
+        ));
+    }
     out
+}
+
+fn parse_address(raw: &str, label: &str) -> Result<Mailbox> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("{label} address must not be empty");
+    }
+    trimmed
+        .parse()
+        .with_context(|| format!("invalid {label} address '{trimmed}'"))
 }
 
 /// Validates the request and builds the MIME message without touching the
@@ -147,38 +202,83 @@ pub fn prepare(account: &AccountConfig, req: &SendRequest) -> Result<PreparedMes
     })?;
     let envelope_from = from_mailbox.email.to_string();
 
-    let mut recipients: Vec<Mailbox> = Vec::with_capacity(req.to.len());
-    let mut envelope_to: Vec<String> = Vec::with_capacity(req.to.len());
+    let mut to_mailboxes: Vec<Mailbox> = Vec::with_capacity(req.to.len());
     for raw in &req.to {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            bail!("recipient address must not be empty");
+        to_mailboxes.push(parse_address(raw, "recipient")?);
+    }
+    let mut cc_mailboxes: Vec<Mailbox> = Vec::with_capacity(req.cc.len());
+    for raw in &req.cc {
+        cc_mailboxes.push(parse_address(raw, "cc recipient")?);
+    }
+    let mut bcc_mailboxes: Vec<Mailbox> = Vec::with_capacity(req.bcc.len());
+    for raw in &req.bcc {
+        bcc_mailboxes.push(parse_address(raw, "bcc recipient")?);
+    }
+    let reply_to_mailbox = match &req.reply_to {
+        Some(raw) => Some(parse_address(raw, "reply-to")?),
+        None => None,
+    };
+
+    let mut envelope_to: Vec<String> = Vec::new();
+    for mailbox in to_mailboxes
+        .iter()
+        .chain(cc_mailboxes.iter())
+        .chain(bcc_mailboxes.iter())
+    {
+        let address = mailbox.email.to_string();
+        if !envelope_to.contains(&address) {
+            envelope_to.push(address);
         }
-        let mailbox: Mailbox = trimmed
-            .parse()
-            .with_context(|| format!("invalid recipient address '{trimmed}'"))?;
-        envelope_to.push(mailbox.email.to_string());
-        recipients.push(mailbox);
     }
 
     let mut builder = Message::builder()
         .from(from_mailbox)
         .subject(req.subject.clone());
-    for mailbox in recipients {
+    for mailbox in to_mailboxes {
         builder = builder.to(mailbox);
     }
+    for mailbox in cc_mailboxes {
+        builder = builder.cc(mailbox);
+    }
+    for mailbox in bcc_mailboxes {
+        builder = builder.bcc(mailbox);
+    }
+    if let Some(reply_to) = reply_to_mailbox {
+        builder = builder.reply_to(reply_to);
+    }
 
-    let message = match &req.html {
-        Some(html) => builder
-            .multipart(MultiPart::alternative_plain_html(
+    let message = if req.attachments.is_empty() {
+        match &req.html {
+            Some(html) => builder
+                .multipart(MultiPart::alternative_plain_html(
+                    req.body.clone(),
+                    html.clone(),
+                ))
+                .context("failed to build multipart/alternative message")?,
+            None => builder
+                .header(ContentType::TEXT_PLAIN)
+                .body(req.body.clone())
+                .context("failed to build text/plain message")?,
+        }
+    } else {
+        let mut mixed = if let Some(html) = &req.html {
+            MultiPart::mixed().multipart(MultiPart::alternative_plain_html(
                 req.body.clone(),
                 html.clone(),
             ))
-            .context("failed to build multipart/alternative message")?,
-        None => builder
-            .header(ContentType::TEXT_PLAIN)
-            .body(req.body.clone())
-            .context("failed to build text/plain message")?,
+        } else {
+            MultiPart::mixed().singlepart(SinglePart::plain(req.body.clone()))
+        };
+        for attachment in &req.attachments {
+            let content_type = ContentType::parse(&attachment.content_type)
+                .unwrap_or_else(|_| ContentType::parse("application/octet-stream").unwrap());
+            let part = Attachment::new(attachment.filename.clone())
+                .body(attachment.data.clone(), content_type);
+            mixed = mixed.singlepart(part);
+        }
+        builder
+            .multipart(mixed)
+            .context("failed to build multipart/mixed message")?
     };
 
     Ok(PreparedMessage {
@@ -291,9 +391,13 @@ mod tests {
                 "Alice <alice@example.com>".to_string(),
                 "bob@example.com".to_string(),
             ],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            reply_to: None,
             subject: "Hello from LetterLoom".to_string(),
             body: "Test body\nsecond line".to_string(),
             html: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -458,5 +562,73 @@ password_env = "X"
         )
         .unwrap();
         assert_eq!(cfg.accounts[0].smtp_port, 465);
+    }
+
+    #[test]
+    fn prepares_cc_bcc_reply_to_and_attachments() {
+        let acc = account("smtp.example.com", 465, true);
+        let mut req = plain_request();
+        req.cc = vec!["Carol <carol@example.com>".to_string()];
+        req.bcc = vec!["dave@example.com".to_string()];
+        req.reply_to = Some("support@example.com".to_string());
+        req.attachments = vec![OutgoingAttachment {
+            filename: "report.txt".to_string(),
+            content_type: "text/plain".to_string(),
+            data: b"attachment body".to_vec(),
+        }];
+        let prepared = prepare(&acc, &req).unwrap();
+        assert_eq!(
+            prepared.envelope_to(),
+            &[
+                "alice@example.com",
+                "bob@example.com",
+                "carol@example.com",
+                "dave@example.com"
+            ]
+        );
+        let raw = String::from_utf8_lossy(&prepared.message().formatted()).to_string();
+        assert!(raw.contains("Cc: Carol <carol@example.com>"));
+        assert!(raw.contains("Reply-To: support@example.com"));
+        assert!(!raw.contains("Bcc: dave@example.com"));
+        assert!(raw.contains("multipart/mixed"));
+        assert!(raw.contains("report.txt"));
+        assert!(raw.contains("attachment body"));
+        let preview = prepared.preview();
+        assert!(preview.contains("Cc: Carol <carol@example.com>"));
+        assert!(preview.contains("Bcc: dave@example.com"));
+        assert!(preview.contains("Reply-To: support@example.com"));
+        assert!(preview.contains("attachment 1: report.txt (text/plain, 15 bytes)"));
+    }
+
+    #[test]
+    fn multipart_attachments_with_html_body() {
+        let acc = account("smtp.example.com", 587, true);
+        let mut req = plain_request();
+        req.html = Some("<p>HTML body</p>".to_string());
+        req.attachments = vec![OutgoingAttachment {
+            filename: "image.png".to_string(),
+            content_type: "image/png".to_string(),
+            data: vec![1, 2, 3, 4],
+        }];
+        let prepared = prepare(&acc, &req).unwrap();
+        let raw = String::from_utf8_lossy(&prepared.message().formatted()).to_string();
+        assert!(raw.contains("multipart/mixed"));
+        assert!(raw.contains("multipart/alternative"));
+        assert!(raw.contains("image/png"));
+        assert!(raw.contains("HTML body"));
+    }
+
+    #[test]
+    fn rejects_invalid_cc_bcc_and_reply_to() {
+        let acc = account("smtp.example.com", 465, true);
+        let mut req = plain_request();
+        req.cc = vec!["bad cc".to_string()];
+        assert!(prepare(&acc, &req).is_err());
+        let mut req = plain_request();
+        req.bcc = vec!["bad@".to_string()];
+        assert!(prepare(&acc, &req).is_err());
+        let mut req = plain_request();
+        req.reply_to = Some(String::new());
+        assert!(prepare(&acc, &req).is_err());
     }
 }
