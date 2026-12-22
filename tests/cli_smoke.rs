@@ -256,7 +256,8 @@ fn list_search_and_show_work_on_an_indexed_database() {
             attachments: vec![NewAttachment {
                 filename: "report.pdf".to_string(),
                 content_type: "application/pdf".to_string(),
-                size: 2048,
+                size: 7,
+                data: b"PDFDATA".to_vec(),
             }],
         };
         db.upsert_message(&message).unwrap()
@@ -305,10 +306,30 @@ fn list_search_and_show_work_on_an_indexed_database() {
     assert!(stdout.contains("Message-ID: <m7@example.com>"));
     assert!(stdout.contains("From: Alice <alice@example.com>"));
     assert!(stdout.contains("Attachments: 1"));
-    assert!(stdout.contains("  - report.pdf (application/pdf, 2048 bytes)"));
+    assert!(stdout.contains("  - [1] report.pdf (application/pdf, 7 bytes)"));
     assert!(stdout.contains("The forecast is ready for review."));
     assert!(!stdout.contains("<script"));
     assert!(!stdout.contains("alert('xss')"));
+
+    let download_path = dir.path().join("downloaded.pdf");
+    let output = Command::new(BIN)
+        .args([
+            "--config",
+            config_arg,
+            "download",
+            "1",
+            "--output",
+            download_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read(&download_path).unwrap(), b"PDFDATA");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("saved report.pdf"));
 
     let output = Command::new(BIN)
         .args(["--config", config_arg, "search", "nomatchhere"])

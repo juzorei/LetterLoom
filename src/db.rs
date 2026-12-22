@@ -14,7 +14,7 @@ use crate::config::AccountConfig;
 use crate::mime::ParsedMessage;
 
 /// Schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Initial schema (version 1).
 const MIGRATION_V1: &str = r#"
@@ -124,6 +124,15 @@ pub struct NewAttachment {
     pub filename: String,
     pub content_type: String,
     pub size: i64,
+    pub data: Vec<u8>,
+}
+
+/// Stored attachment metadata and content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentContent {
+    pub filename: String,
+    pub content_type: String,
+    pub data: Vec<u8>,
 }
 
 /// A parsed, normalized message ready to be upserted.
@@ -175,6 +184,7 @@ impl NewMessage {
                     filename: a.filename.clone(),
                     content_type: a.content_type.clone(),
                     size: i64::try_from(a.size).unwrap_or(i64::MAX),
+                    data: a.data.clone(),
                 })
                 .collect(),
         }
@@ -402,6 +412,16 @@ impl Database {
             tx.execute_batch(MIGRATION_V1)
                 .context("failed to apply schema migration v1")?;
             tx.pragma_update(None, "user_version", 1)?;
+            tx.commit()?;
+        }
+        if version < 2 {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(
+                "ALTER TABLE attachments ADD COLUMN data BLOB;\n\
+                 UPDATE attachments SET data = X'' WHERE data IS NULL;",
+            )
+            .context("failed to apply schema migration v2")?;
+            tx.pragma_update(None, "user_version", 2)?;
             tx.commit()?;
         }
         Ok(())
@@ -634,13 +654,14 @@ impl Database {
 
         for attachment in &msg.attachments {
             tx.execute(
-                "INSERT INTO attachments (message_id, filename, content_type, size)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO attachments (message_id, filename, content_type, size, data)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     id,
                     attachment.filename.as_str(),
                     attachment.content_type.as_str(),
                     attachment.size,
+                    attachment.data.as_slice(),
                 ],
             )?;
         }
@@ -784,6 +805,26 @@ impl Database {
         detail.attachments = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(Some(detail))
     }
+
+    /// Return attachment metadata and contents by attachment id.
+    pub fn attachment_content(&self, attachment_id: i64) -> Result<Option<AttachmentContent>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT filename, content_type, data FROM attachments WHERE id = ?1",
+                params![attachment_id],
+                |row| {
+                    let data: Option<Vec<u8>> = row.get(2)?;
+                    Ok(AttachmentContent {
+                        filename: row.get(0)?,
+                        content_type: row.get(1)?,
+                        data: data.unwrap_or_default(),
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
 }
 
 /// Removes one message's tokens from the external-content FTS5 index using the
@@ -918,6 +959,7 @@ password_env = "LETTERLOOM_DB_TEST_PASSWORD"
             filename: "a.txt".to_string(),
             content_type: "text/plain".to_string(),
             size: 3,
+            data: Vec::new(),
         });
         let id = db.upsert_message(&msg).unwrap();
         db.conn
@@ -1016,6 +1058,7 @@ password_env = "LETTERLOOM_DB_TEST_PASSWORD"
             filename: "old.txt".to_string(),
             content_type: "text/plain".to_string(),
             size: 10,
+            data: Vec::new(),
         });
         let id1 = db.upsert_message(&first).unwrap();
 
@@ -1032,11 +1075,13 @@ password_env = "LETTERLOOM_DB_TEST_PASSWORD"
                 filename: "new.pdf".to_string(),
                 content_type: "application/pdf".to_string(),
                 size: 200,
+                data: Vec::new(),
             },
             NewAttachment {
                 filename: "second.txt".to_string(),
                 content_type: "text/plain".to_string(),
                 size: 5,
+                data: Vec::new(),
             },
         ];
         let id2 = db.upsert_message(&second).unwrap();
@@ -1080,6 +1125,7 @@ password_env = "LETTERLOOM_DB_TEST_PASSWORD"
             filename: "x.bin".to_string(),
             content_type: "application/octet-stream".to_string(),
             size: 1,
+            data: Vec::new(),
         });
         let id = db.upsert_message(&msg).unwrap();
         assert_eq!(db.search_messages("uniqueword", 20).unwrap().len(), 1);

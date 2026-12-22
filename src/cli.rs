@@ -46,6 +46,8 @@ pub enum Command {
     Search(SearchArgs),
     /// Show one indexed message with headers, body and attachments.
     Show(ShowArgs),
+    /// Download an attachment by its id (shown by `show`).
+    Download(DownloadArgs),
     /// Send a message via SMTP.
     Send(SendArgs),
     /// Run the MCP stdio server (read-only tools).
@@ -99,6 +101,16 @@ pub struct ShowArgs {
     /// Local message id (from list or search).
     #[arg(value_name = "ID", value_parser = parse_positive_id)]
     pub id: i64,
+}
+
+#[derive(Debug, Args)]
+pub struct DownloadArgs {
+    /// Attachment id shown by `letterloom show`.
+    #[arg(value_name = "ID", value_parser = parse_positive_id)]
+    pub attachment_id: i64,
+    /// Destination file path.
+    #[arg(long, value_name = "PATH")]
+    pub output: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -165,6 +177,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::List(args) => cmd_list(&db_path, args),
         Command::Search(args) => cmd_search(&db_path, args),
         Command::Show(args) => cmd_show(&db_path, args),
+        Command::Download(args) => cmd_download(&db_path, args),
         Command::Send(args) => cmd_send(&config, args),
         Command::Mcp => mcp::serve_stdio(&config, &db_path),
     }
@@ -292,6 +305,28 @@ fn cmd_show(db_path: &Path, args: ShowArgs) -> Result<()> {
     Ok(())
 }
 
+fn cmd_download(db_path: &Path, args: DownloadArgs) -> Result<()> {
+    let db = Database::open(db_path)?;
+    let Some(attachment) = db.attachment_content(args.attachment_id)? else {
+        bail!("attachment {} not found", args.attachment_id);
+    };
+    if let Some(parent) = args.output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(&args.output, &attachment.data)
+        .with_context(|| format!("failed to write {}", args.output.display()))?;
+    println!(
+        "saved {} ({} bytes) from attachment {} -> {}",
+        attachment.filename,
+        attachment.data.len(),
+        args.attachment_id,
+        args.output.display()
+    );
+    Ok(())
+}
+
 /// Renders a message for `letterloom show`. HTML fallback is sanitized again
 /// before being converted to plain text.
 pub fn render_message(message: &MessageDetail) -> String {
@@ -316,8 +351,8 @@ pub fn render_message(message: &MessageDetail) -> String {
         out.push_str(&format!("Attachments: {}\n", message.attachments.len()));
         for attachment in &message.attachments {
             out.push_str(&format!(
-                "  - {} ({}, {} bytes)\n",
-                attachment.filename, attachment.content_type, attachment.size
+                "  - [{}] {} ({}, {} bytes)\n",
+                attachment.id, attachment.filename, attachment.content_type, attachment.size
             ));
         }
     }
@@ -653,8 +688,8 @@ mod tests {
         assert!(rendered.contains("From: Alice <alice@example.com>\n"));
         assert!(rendered.contains("Subject: Report\n"));
         assert!(rendered.contains("Attachments: 2\n"));
-        assert!(rendered.contains("  - report.pdf (application/pdf, 2048 bytes)\n"));
-        assert!(rendered.contains("  - notes.txt (text/plain, 12 bytes)\n"));
+        assert!(rendered.contains("  - [1] report.pdf (application/pdf, 2048 bytes)\n"));
+        assert!(rendered.contains("  - [2] notes.txt (text/plain, 12 bytes)\n"));
         assert!(rendered.contains("Hello Bob"));
         assert!(rendered.contains("Bye"));
         assert!(!rendered.contains("<script"));

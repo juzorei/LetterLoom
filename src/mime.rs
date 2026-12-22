@@ -14,12 +14,13 @@ pub enum MimeError {
     Unparseable,
 }
 
-/// Attachment metadata. Attachment contents are intentionally not stored in 1.0.
+/// Attachment metadata and contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedAttachment {
     pub filename: String,
     pub content_type: String,
     pub size: usize,
+    pub data: Vec<u8>,
 }
 
 /// Normalized representation of a parsed message.
@@ -148,10 +149,12 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
                     _ => ct.ctype().to_string(),
                 })
                 .unwrap_or_else(|| "application/octet-stream".to_string());
+            let data = part.contents().to_vec();
             ParsedAttachment {
                 filename,
                 content_type: clean_header(&content_type),
-                size: part.contents().len(),
+                size: data.len(),
+                data,
             }
         })
         .collect();
