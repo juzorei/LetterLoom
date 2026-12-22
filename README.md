@@ -16,6 +16,8 @@ Local-first email core and MCP server for AI agents in one Rust binary. It synch
 ## Features
 
 - IMAP over implicit TLS with `UIDVALIDITY`/`last_uid` tracking and resume after interruption.
+- Flag refresh from the server on every sync, and optional local pruning of messages that no longer exist on the server (`sync --prune`).
+- Archive export to mbox or JSON Lines (`export`) with account/folder filters.
 - Authentication with passwords or OAuth2: IMAP and SMTP `XOAUTH2` access tokens, including a refresh-token flow.
 - MIME parsing: headers, `text/plain`, HTML, attachments metadata and contents.
 - HTML sanitization: scripts, frames, forms, event handlers and `javascript:` URLs removed.
@@ -111,11 +113,12 @@ Notes on OAuth2:
 | Command | Description |
 | --- | --- |
 | `account list` | List configured accounts without passwords or tokens |
-| `sync [--account NAME] [--folder INBOX] [--limit N]` | Fetch new messages into SQLite |
+| `sync [--account NAME] [--folder INBOX] [--limit N] [--prune]` | Fetch new messages and refresh flags; `--prune` also removes local messages whose UID is missing on the server |
 | `list [--account NAME] [--folder FOLDER] [--limit 50]` | List recent messages |
 | `search "query" [--limit 20]` | Full-text search |
 | `show <id>` | Show headers, body and attachments metadata |
 | `download <attachment-id> --output PATH` | Save an attachment to a file |
+| `export [--format mbox\|jsonl] [--output PATH] [--account NAME] [--folder FOLDER]` | Export indexed messages (default `--format mbox`; stdout unless `--output` is given) |
 | `send --account NAME --to ... --subject ... --body ... [--html FILE] [--dry-run]` | Send via SMTP |
 | `mcp` | Run the read-only MCP stdio server |
 
@@ -127,7 +130,11 @@ Notes on OAuth2:
 
 - No interactive OAuth2 consent/browser flow: tokens must be supplied through environment variables or obtained with the refresh-token grant (which requires an existing refresh token). Refreshed access tokens are not cached across runs.
 - No EWS/Graph, PGP/S-MIME or desktop UI.
-- No Sent copy or flag/expunge synchronization.
+- No Sent copy and no server-side changes: flag updates are one-way (server to local), local flags are never pushed, and messages are never deleted or expunged on the server. `sync --prune` only deletes local rows whose UID is missing from the server mailbox; pruning is skipped when the server reports an empty mailbox, so a folder that is empty on the server is never emptied locally by `--prune`.
+- `export` renders from the normalized SQLite rows, not from the original MIME source (raw MIME is not stored). Each message is rebuilt from `From`/`To`/`Cc`/`Subject`/`Date`/`Message-ID` headers plus the stored plain-text body; HTML-only mail is converted to text after sanitization. HTML parts, raw MIME structure, attachment contents, flags-as-mailbox-status and all other headers are not exported.
+- mbox output is a basic, uncompressed mbox stream: each message starts with `From <sender> <asctime>` (UTC, derived from the stored date; unknown dates use the Unix epoch), body lines starting with `From ` are escaped as `>From `, and entries end with a blank line. There are no `Content-Length`, `Status`/`X-Status` or `X-Keywords` headers; mbox variants and streaming for very large archives are not implemented (the export is built in memory).
+- JSON Lines output has one object per message with `id`, `account`, `folder`, `uid`, `message_id`, `subject`, `from_addr`, `from_name`, `to_addrs`, `cc_addrs`, `date`, `flags`, `body_text` and `attachments` metadata (`id`, `filename`, `content_type`, `size` only, never contents).
+- Both export formats are ordered by message date and local id (oldest first), export all matching rows (no 1000-row `list` cap), match `--account` exactly and `--folder` case-insensitively, and write nothing to stdout except the export body (the summary is printed only when `--output` is used).
 - IMAP/SMTP require network access to real mail servers for end-to-end testing.
 
 ## Development
