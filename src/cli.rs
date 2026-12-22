@@ -4,10 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
 
 use crate::config::Config;
-use crate::db::{Database, MessageDetail};
+use crate::db::{Database, ListFilter, MessageDetail};
 use crate::export::{render_export, ExportFormat};
 use crate::imap_sync::{select_accounts, sync_account};
 use crate::mcp;
@@ -27,6 +28,10 @@ pub struct Cli {
         default_value = "letterloom.toml"
     )]
     pub config: PathBuf,
+
+    /// Emit a single JSON document to stdout instead of tabular text.
+    #[arg(long, global = true)]
+    pub json: bool,
 
     #[command(subcommand)]
     pub command: Command,
@@ -90,6 +95,21 @@ pub struct ListArgs {
     /// Maximum number of messages to show.
     #[arg(long, value_name = "N", default_value_t = 50, value_parser = parse_limit)]
     pub limit: usize,
+    /// Only unread messages (flags not containing \Seen).
+    #[arg(long)]
+    pub unread: bool,
+    /// Only messages whose sender address or name contains this text (case-insensitive).
+    #[arg(long, value_name = "SUBSTRING", value_parser = parse_non_empty)]
+    pub from: Option<String>,
+    /// Only messages whose subject contains this text (case-insensitive).
+    #[arg(long, value_name = "SUBSTRING", value_parser = parse_non_empty)]
+    pub subject: Option<String>,
+    /// Only messages dated on or after this day (YYYY-MM-DD).
+    #[arg(long, value_name = "YYYY-MM-DD", value_parser = parse_iso_date)]
+    pub since: Option<String>,
+    /// Only messages dated before this day (YYYY-MM-DD).
+    #[arg(long, value_name = "YYYY-MM-DD", value_parser = parse_iso_date)]
+    pub before: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -100,6 +120,12 @@ pub struct SearchArgs {
     /// Maximum number of results to show.
     #[arg(long, value_name = "N", default_value_t = 20, value_parser = parse_limit)]
     pub limit: usize,
+    /// Only results from this account.
+    #[arg(long, value_name = "NAME")]
+    pub account: Option<String>,
+    /// Only results from this folder.
+    #[arg(long, value_name = "FOLDER")]
+    pub folder: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -183,22 +209,48 @@ fn parse_positive_id(raw: &str) -> std::result::Result<i64, String> {
     Ok(value)
 }
 
+fn parse_non_empty(raw: &str) -> std::result::Result<String, String> {
+    if raw.trim().is_empty() {
+        Err("value must not be empty".to_string())
+    } else {
+        Ok(raw.to_string())
+    }
+}
+
+fn parse_iso_date(raw: &str) -> std::result::Result<String, String> {
+    if raw.len() != 10 {
+        return Err(format!("invalid date '{raw}': expected YYYY-MM-DD"));
+    }
+    let parsed = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .map_err(|_| format!("invalid date '{raw}': expected YYYY-MM-DD"))?;
+    if parsed.format("%Y-%m-%d").to_string() != raw {
+        return Err(format!("invalid date '{raw}': expected YYYY-MM-DD"));
+    }
+    Ok(raw.to_string())
+}
+
 fn one_line(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn print_json<T: serde::Serialize>(value: &T) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
 }
 
 /// Executes a parsed CLI command.
 pub fn run(cli: Cli) -> Result<()> {
     let config = Config::load(&cli.config)?;
     let db_path = config.database_path(&cli.config);
+    let json = cli.json;
     match cli.command {
         Command::Account {
             command: AccountCommand::List,
-        } => cmd_account_list(&config),
-        Command::Sync(args) => cmd_sync(&config, &db_path, args),
-        Command::List(args) => cmd_list(&db_path, args),
-        Command::Search(args) => cmd_search(&db_path, args),
-        Command::Show(args) => cmd_show(&db_path, args),
+        } => cmd_account_list(&config, json),
+        Command::Sync(args) => cmd_sync(&config, &db_path, args, json),
+        Command::List(args) => cmd_list(&db_path, args, json),
+        Command::Search(args) => cmd_search(&db_path, args, json),
+        Command::Show(args) => cmd_show(&db_path, args, json),
         Command::Download(args) => cmd_download(&db_path, args),
         Command::Export(args) => cmd_export(&db_path, args),
         Command::Send(args) => cmd_send(&config, args),
@@ -206,7 +258,31 @@ pub fn run(cli: Cli) -> Result<()> {
     }
 }
 
-fn cmd_account_list(config: &Config) -> Result<()> {
+fn cmd_account_list(config: &Config, json: bool) -> Result<()> {
+    if json {
+        let accounts: Vec<serde_json::Value> = config
+            .accounts
+            .iter()
+            .map(|account| {
+                serde_json::json!({
+                    "name": account.name,
+                    "email": account.email,
+                    "imap_host": account.imap_host,
+                    "imap_port": account.imap_port,
+                    "imap_tls": account.imap_tls,
+                    "smtp_host": account.smtp_host,
+                    "smtp_port": account.smtp_port,
+                    "smtp_tls": account.smtp_tls,
+                    "username": account.username,
+                    "folders": account.folders,
+                })
+            })
+            .collect();
+        return print_json(&serde_json::json!({
+            "count": accounts.len(),
+            "accounts": accounts
+        }));
+    }
     if config.accounts.is_empty() {
         println!("No accounts configured.");
         return Ok(());
@@ -228,7 +304,7 @@ fn cmd_account_list(config: &Config) -> Result<()> {
     Ok(())
 }
 
-fn cmd_sync(config: &Config, db_path: &Path, args: SyncArgs) -> Result<()> {
+fn cmd_sync(config: &Config, db_path: &Path, args: SyncArgs, json: bool) -> Result<()> {
     if args
         .folder
         .as_deref()
@@ -243,6 +319,8 @@ fn cmd_sync(config: &Config, db_path: &Path, args: SyncArgs) -> Result<()> {
 
     let mut db = Database::open(db_path)?;
     let mut failures = 0usize;
+    let mut json_reports: Vec<serde_json::Value> = Vec::new();
+    let mut json_errors: Vec<serde_json::Value> = Vec::new();
     for account in accounts {
         match sync_account(
             &mut db,
@@ -253,24 +331,28 @@ fn cmd_sync(config: &Config, db_path: &Path, args: SyncArgs) -> Result<()> {
         ) {
             Ok(reports) => {
                 for report in reports {
-                    println!(
-                        "account={} folder={} fetched={} stored={} skipped={} flags_updated={} pruned={} uidvalidity={} last_uid={}{}",
-                        report.account,
-                        report.folder,
-                        report.fetched,
-                        report.stored,
-                        report.skipped,
-                        report.flags_updated,
-                        report.pruned,
-                        report.uidvalidity,
-                        report.last_uid,
-                        if report.uidvalidity_reset {
-                            " uidvalidity_reset=true"
-                        } else {
-                            ""
-                        }
-                    );
-                    for warning in report.warnings {
+                    if json {
+                        json_reports.push(serde_json::to_value(&report)?);
+                    } else {
+                        println!(
+                            "account={} folder={} fetched={} stored={} skipped={} flags_updated={} pruned={} uidvalidity={} last_uid={}{}",
+                            report.account,
+                            report.folder,
+                            report.fetched,
+                            report.stored,
+                            report.skipped,
+                            report.flags_updated,
+                            report.pruned,
+                            report.uidvalidity,
+                            report.last_uid,
+                            if report.uidvalidity_reset {
+                                " uidvalidity_reset=true"
+                            } else {
+                                ""
+                            }
+                        );
+                    }
+                    for warning in &report.warnings {
                         eprintln!(
                             "warning: {warning} (account '{}', folder '{}')",
                             report.account, report.folder
@@ -279,10 +361,23 @@ fn cmd_sync(config: &Config, db_path: &Path, args: SyncArgs) -> Result<()> {
                 }
             }
             Err(err) => {
-                eprintln!("error: account '{}': {err:#}", account.name);
+                let message = format!("{err:#}");
+                eprintln!("error: account '{}': {message}", account.name);
+                if json {
+                    json_errors.push(serde_json::json!({
+                        "account": account.name,
+                        "error": message,
+                    }));
+                }
                 failures += 1;
             }
         }
+    }
+    if json {
+        print_json(&serde_json::json!({
+            "reports": json_reports,
+            "errors": json_errors,
+        }))?;
     }
     if failures > 0 {
         bail!("sync failed for {failures} account(s)");
@@ -290,9 +385,41 @@ fn cmd_sync(config: &Config, db_path: &Path, args: SyncArgs) -> Result<()> {
     Ok(())
 }
 
-fn cmd_list(db_path: &Path, args: ListArgs) -> Result<()> {
+fn cmd_list(db_path: &Path, args: ListArgs, json: bool) -> Result<()> {
     let db = Database::open(db_path)?;
-    let messages = db.list_messages(args.account.as_deref(), args.folder.as_deref(), args.limit)?;
+    let filter = ListFilter {
+        account: args.account,
+        folder: args.folder,
+        unread: args.unread,
+        from: args.from,
+        subject: args.subject,
+        since: args.since,
+        before: args.before,
+    };
+    let messages = db.list_messages_filtered(&filter, args.limit)?;
+    if json {
+        let messages: Vec<serde_json::Value> = messages
+            .iter()
+            .map(|message| {
+                serde_json::json!({
+                    "id": message.id,
+                    "account": message.account,
+                    "folder": message.folder,
+                    "uid": message.uid,
+                    "date": message.date,
+                    "from": message.from_display(),
+                    "from_addr": message.from_addr,
+                    "from_name": message.from_name,
+                    "subject": message.subject,
+                    "has_attachments": message.has_attachments,
+                })
+            })
+            .collect();
+        return print_json(&serde_json::json!({
+            "count": messages.len(),
+            "messages": messages,
+        }));
+    }
     println!("ID\tDATE\tFROM\tSUBJECT");
     for message in messages {
         println!(
@@ -306,13 +433,46 @@ fn cmd_list(db_path: &Path, args: ListArgs) -> Result<()> {
     Ok(())
 }
 
-fn cmd_search(db_path: &Path, args: SearchArgs) -> Result<()> {
+fn cmd_search(db_path: &Path, args: SearchArgs, json: bool) -> Result<()> {
     let query = args.query.trim();
     if query.is_empty() {
         bail!("search query must not be empty");
     }
+    if args
+        .folder
+        .as_deref()
+        .is_some_and(|folder| folder.trim().is_empty())
+    {
+        bail!("--folder must not be empty");
+    }
     let db = Database::open(db_path)?;
-    let hits = db.search_messages(query, args.limit)?;
+    let hits = db.search_messages_filtered(
+        query,
+        args.account.as_deref(),
+        args.folder.as_deref(),
+        args.limit,
+    )?;
+    if json {
+        let results: Vec<serde_json::Value> = hits
+            .iter()
+            .map(|hit| {
+                serde_json::json!({
+                    "id": hit.id,
+                    "date": hit.date,
+                    "from": hit.from_display(),
+                    "from_addr": hit.from_addr,
+                    "from_name": hit.from_name,
+                    "subject": hit.subject,
+                    "snippet": hit.snippet,
+                })
+            })
+            .collect();
+        return print_json(&serde_json::json!({
+            "query": query,
+            "count": results.len(),
+            "results": results,
+        }));
+    }
     println!("ID\tDATE\tFROM\tSUBJECT\tSNIPPET");
     for hit in hits {
         println!(
@@ -327,13 +487,54 @@ fn cmd_search(db_path: &Path, args: SearchArgs) -> Result<()> {
     Ok(())
 }
 
-fn cmd_show(db_path: &Path, args: ShowArgs) -> Result<()> {
+fn cmd_show(db_path: &Path, args: ShowArgs, json: bool) -> Result<()> {
     let db = Database::open(db_path)?;
     let Some(message) = db.get_message(args.id)? else {
         bail!("message {} not found", args.id);
     };
+    if json {
+        return print_json(&message_detail_json(&message));
+    }
     print!("{}", render_message(&message));
     Ok(())
+}
+
+/// JSON representation used by `show --json`: every stored message field,
+/// sanitized HTML, the effective plain-text body (with sanitized HTML
+/// fallback) and attachment metadata.
+fn message_detail_json(message: &MessageDetail) -> serde_json::Value {
+    let body_html = message
+        .body_html
+        .as_deref()
+        .map(sanitize_html)
+        .filter(|html| !html.trim().is_empty());
+    let body_text = if !message.body_text.trim().is_empty() {
+        message.body_text.clone()
+    } else {
+        body_html.as_deref().map(html_to_text).unwrap_or_default()
+    };
+    serde_json::json!({
+        "id": message.id,
+        "account_id": message.account_id,
+        "folder_id": message.folder_id,
+        "account": message.account,
+        "folder": message.folder,
+        "uid": message.uid,
+        "message_id": message.message_id,
+        "subject": message.subject,
+        "from_addr": message.from_addr,
+        "from_name": message.from_name,
+        "from": message.from_display(),
+        "to_addrs": message.to_addrs,
+        "cc_addrs": message.cc_addrs,
+        "date": message.date,
+        "flags": message.flags,
+        "body_text": &body_text,
+        "body_html": &body_html,
+        "body": &body_text,
+        "has_attachments": message.has_attachments,
+        "attachments": &message.attachments,
+    })
 }
 
 fn cmd_download(db_path: &Path, args: DownloadArgs) -> Result<()> {
@@ -645,6 +846,119 @@ mod tests {
     }
 
     #[test]
+    fn parses_global_json_flag_at_any_position() {
+        let before = Cli::try_parse_from(["letterloom", "--json", "list"]).unwrap();
+        assert!(before.json);
+        let after = Cli::try_parse_from(["letterloom", "list", "--json"]).unwrap();
+        assert!(after.json);
+        let account = Cli::try_parse_from(["letterloom", "account", "list", "--json"]).unwrap();
+        assert!(account.json);
+        let default = Cli::try_parse_from(["letterloom", "list"]).unwrap();
+        assert!(!default.json);
+    }
+
+    #[test]
+    fn parses_list_filters_and_validates_dates() {
+        let cli = Cli::try_parse_from([
+            "letterloom",
+            "list",
+            "--account",
+            "personal",
+            "--folder",
+            "INBOX",
+            "--limit",
+            "10",
+            "--unread",
+            "--from",
+            "Alice",
+            "--subject",
+            "budget",
+            "--since",
+            "2025-04-01",
+            "--before",
+            "2025-05-01",
+        ])
+        .unwrap();
+        match cli.command {
+            List(args) => {
+                assert_eq!(args.account.as_deref(), Some("personal"));
+                assert_eq!(args.folder.as_deref(), Some("INBOX"));
+                assert_eq!(args.limit, 10);
+                assert!(args.unread);
+                assert_eq!(args.from.as_deref(), Some("Alice"));
+                assert_eq!(args.subject.as_deref(), Some("budget"));
+                assert_eq!(args.since.as_deref(), Some("2025-04-01"));
+                assert_eq!(args.before.as_deref(), Some("2025-05-01"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let defaults = Cli::try_parse_from(["letterloom", "list"]).unwrap();
+        match defaults.command {
+            List(args) => {
+                assert!(!args.unread);
+                assert_eq!(args.from, None);
+                assert_eq!(args.subject, None);
+                assert_eq!(args.since, None);
+                assert_eq!(args.before, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for bad in [
+            "2025-13-01",
+            "2025-02-30",
+            "2025-4-1",
+            "01-04-2025",
+            "today",
+        ] {
+            assert!(
+                Cli::try_parse_from(["letterloom", "list", "--since", bad]).is_err(),
+                "since '{bad}' should be rejected"
+            );
+            assert!(
+                Cli::try_parse_from(["letterloom", "list", "--before", bad]).is_err(),
+                "before '{bad}' should be rejected"
+            );
+        }
+        assert!(Cli::try_parse_from(["letterloom", "list", "--from", ""]).is_err());
+        assert!(Cli::try_parse_from(["letterloom", "list", "--subject", "   "]).is_err());
+    }
+
+    #[test]
+    fn parses_search_account_and_folder_filters() {
+        let cli = Cli::try_parse_from([
+            "letterloom",
+            "search",
+            "invoice",
+            "--account",
+            "work",
+            "--folder",
+            "Archive",
+            "--limit",
+            "3",
+        ])
+        .unwrap();
+        match cli.command {
+            Search(args) => {
+                assert_eq!(args.query, "invoice");
+                assert_eq!(args.limit, 3);
+                assert_eq!(args.account.as_deref(), Some("work"));
+                assert_eq!(args.folder.as_deref(), Some("Archive"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let defaults = Cli::try_parse_from(["letterloom", "search", "invoice"]).unwrap();
+        match defaults.command {
+            Search(args) => {
+                assert_eq!(args.account, None);
+                assert_eq!(args.folder, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
     fn parses_search_query_and_limit() {
         let cli = Cli::try_parse_from(["letterloom", "search", "budget forecast"]).unwrap();
         match cli.command {
@@ -763,6 +1077,66 @@ mod tests {
     #[test]
     fn one_line_collapses_whitespace() {
         assert_eq!(one_line("a\tb\r\n c   d"), "a b c d");
+    }
+
+    #[test]
+    fn message_detail_json_includes_fields_sanitized_body_and_attachments() {
+        let message = MessageDetail {
+            id: 3,
+            account_id: 1,
+            folder_id: 2,
+            account: "personal".to_string(),
+            folder: "INBOX".to_string(),
+            uid: 42,
+            message_id: Some("<m@example.com>".to_string()),
+            subject: "Report".to_string(),
+            from_addr: "alice@example.com".to_string(),
+            from_name: Some("Alice".to_string()),
+            to_addrs: "me@example.com".to_string(),
+            cc_addrs: "carol@example.com".to_string(),
+            date: "2025-04-15T10:00:00+00:00".to_string(),
+            flags: "\\Seen".to_string(),
+            body_text: String::new(),
+            body_html: Some(
+                "<p>Hello <b>Bob</b></p><script>alert('xss')</script><p>Bye</p>".to_string(),
+            ),
+            has_attachments: true,
+            attachments: vec![Attachment {
+                id: 1,
+                filename: "report.pdf".to_string(),
+                content_type: "application/pdf".to_string(),
+                size: 2048,
+            }],
+        };
+        let value = message_detail_json(&message);
+        assert_eq!(value["id"], 3);
+        assert_eq!(value["account_id"], 1);
+        assert_eq!(value["folder_id"], 2);
+        assert_eq!(value["account"], "personal");
+        assert_eq!(value["folder"], "INBOX");
+        assert_eq!(value["uid"], 42);
+        assert_eq!(value["message_id"], "<m@example.com>");
+        assert_eq!(value["subject"], "Report");
+        assert_eq!(value["from_addr"], "alice@example.com");
+        assert_eq!(value["from_name"], "Alice");
+        assert_eq!(value["from"], "Alice <alice@example.com>");
+        assert_eq!(value["to_addrs"], "me@example.com");
+        assert_eq!(value["cc_addrs"], "carol@example.com");
+        assert_eq!(value["date"], "2025-04-15T10:00:00+00:00");
+        assert_eq!(value["flags"], "\\Seen");
+        assert_eq!(value["has_attachments"], true);
+        assert_eq!(value["attachments"][0]["filename"], "report.pdf");
+        assert_eq!(value["attachments"][0]["content_type"], "application/pdf");
+        assert_eq!(value["attachments"][0]["size"], 2048);
+        assert!(value["attachments"][0].get("data").is_none());
+
+        let body = value["body"].as_str().unwrap();
+        assert!(body.contains("Hello Bob"));
+        assert!(body.contains("Bye"));
+        assert!(!body.contains("alert('xss')"));
+        assert_eq!(value["body_text"], value["body"]);
+        let html = value["body_html"].as_str().unwrap();
+        assert!(!html.to_lowercase().contains("<script"));
     }
 
     #[test]

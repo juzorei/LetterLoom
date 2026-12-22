@@ -12,6 +12,7 @@ use anyhow::{bail, Context, Result};
 use async_imap::types::Flag;
 use async_imap::{Authenticator, Session};
 use futures_util::TryStreamExt;
+use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -28,7 +29,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(60);
 const LOGOUT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Result of synchronizing one folder.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SyncReport {
     pub account: String,
     pub folder: String,
@@ -803,5 +804,34 @@ password_env = "WORK_PASSWORD"
 
         // Safety rule: an empty server response must not delete the folder.
         assert!(uids_to_prune(&[1, 2, 3], &[]).is_empty());
+    }
+
+    #[test]
+    fn sync_report_serializes_for_json_output() {
+        let report = SyncReport {
+            account: "personal".to_string(),
+            folder: "INBOX".to_string(),
+            uidvalidity: 42,
+            last_uid: 7,
+            fetched: 3,
+            stored: 2,
+            skipped: 1,
+            flags_updated: 4,
+            pruned: 0,
+            uidvalidity_reset: false,
+            warnings: vec!["sample warning".to_string()],
+        };
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["account"], "personal");
+        assert_eq!(value["folder"], "INBOX");
+        assert_eq!(value["uidvalidity"], 42);
+        assert_eq!(value["last_uid"], 7);
+        assert_eq!(value["fetched"], 3);
+        assert_eq!(value["stored"], 2);
+        assert_eq!(value["skipped"], 1);
+        assert_eq!(value["flags_updated"], 4);
+        assert_eq!(value["pruned"], 0);
+        assert_eq!(value["uidvalidity_reset"], false);
+        assert_eq!(value["warnings"][0], "sample warning");
     }
 }

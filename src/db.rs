@@ -251,6 +251,25 @@ impl MessageDetail {
     }
 }
 
+/// Optional filters for [`Database::list_messages_filtered`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListFilter {
+    pub account: Option<String>,
+    pub folder: Option<String>,
+    /// Only messages whose flags do not contain `\Seen`.
+    pub unread: bool,
+    /// Case-insensitive substring matched against `from_addr` or `from_name`.
+    pub from: Option<String>,
+    /// Case-insensitive substring matched against the subject.
+    pub subject: Option<String>,
+    /// Inclusive lower date bound (`YYYY-MM-DD`, compared against the stored
+    /// ISO date prefix).
+    pub since: Option<String>,
+    /// Exclusive upper date bound (`YYYY-MM-DD`, compared against the stored
+    /// ISO date prefix).
+    pub before: Option<String>,
+}
+
 /// One full-text search result.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct SearchHit {
@@ -689,36 +708,83 @@ impl Database {
         folder: Option<&str>,
         limit: usize,
     ) -> Result<Vec<MessageSummary>> {
+        let filter = ListFilter {
+            account: account.map(str::to_string),
+            folder: folder.map(str::to_string),
+            ..ListFilter::default()
+        };
+        self.list_messages_filtered(&filter, limit)
+    }
+
+    /// Lists newest messages first, applying all optional [`ListFilter`]
+    /// criteria in SQL.
+    pub fn list_messages_filtered(
+        &self,
+        filter: &ListFilter,
+        limit: usize,
+    ) -> Result<Vec<MessageSummary>> {
         let limit = limit.clamp(1, 1000) as i64;
         let mut stmt = self.conn.prepare(
-            "SELECT m.id, a.name, f.name, m.uid, m.date, m.from_addr, m.from_name, m.subject, m.has_attachments
+            r#"SELECT m.id, a.name, f.name, m.uid, m.date, m.from_addr, m.from_name, m.subject, m.has_attachments
              FROM messages m
              JOIN accounts a ON a.id = m.account_id
              JOIN folders f ON f.id = m.folder_id
              WHERE (?1 IS NULL OR a.name = ?1)
                AND (?2 IS NULL OR f.name = ?2 COLLATE NOCASE)
+               AND (?3 = 0 OR instr(lower(m.flags), '\seen') = 0)
+               AND (?4 IS NULL OR (
+                        instr(lower(m.from_addr), lower(?4)) > 0
+                        OR instr(lower(COALESCE(m.from_name, '')), lower(?4)) > 0
+                   ))
+               AND (?5 IS NULL OR instr(lower(m.subject), lower(?5)) > 0)
+               AND (?6 IS NULL OR (m.date != '' AND substr(m.date, 1, 10) >= ?6))
+               AND (?7 IS NULL OR (m.date != '' AND substr(m.date, 1, 10) < ?7))
              ORDER BY datetime(m.date) DESC, m.id DESC
-             LIMIT ?3",
+             LIMIT ?8"#,
         )?;
-        let rows = stmt.query_map(params![account, folder, limit], |row| {
-            Ok(MessageSummary {
-                id: row.get(0)?,
-                account: row.get(1)?,
-                folder: row.get(2)?,
-                uid: row.get(3)?,
-                date: row.get(4)?,
-                from_addr: row.get(5)?,
-                from_name: row.get(6)?,
-                subject: row.get(7)?,
-                has_attachments: row.get::<_, i64>(8)? != 0,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![
+                filter.account.as_deref(),
+                filter.folder.as_deref(),
+                i64::from(filter.unread),
+                filter.from.as_deref(),
+                filter.subject.as_deref(),
+                filter.since.as_deref(),
+                filter.before.as_deref(),
+                limit,
+            ],
+            |row| {
+                Ok(MessageSummary {
+                    id: row.get(0)?,
+                    account: row.get(1)?,
+                    folder: row.get(2)?,
+                    uid: row.get(3)?,
+                    date: row.get(4)?,
+                    from_addr: row.get(5)?,
+                    from_name: row.get(6)?,
+                    subject: row.get(7)?,
+                    has_attachments: row.get::<_, i64>(8)? != 0,
+                })
+            },
+        )?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .context("failed to list messages")
     }
 
     /// FTS5 search over subject, from_addr, to_addrs and body_text.
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        self.search_messages_filtered(query, None, None, limit)
+    }
+
+    /// FTS5 search with optional exact account and case-insensitive folder
+    /// filters applied in SQL.
+    pub fn search_messages_filtered(
+        &self,
+        query: &str,
+        account: Option<&str>,
+        folder: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
         let Some(fts_query) = build_fts_query(query) else {
             return Ok(Vec::new());
         };
@@ -728,11 +794,15 @@ impl Database {
                     snippet(messages_fts, -1, '[', ']', '…', 16) AS snippet
              FROM messages_fts
              JOIN messages m ON m.id = messages_fts.rowid
+             JOIN accounts a ON a.id = m.account_id
+             JOIN folders f ON f.id = m.folder_id
              WHERE messages_fts MATCH ?1
+               AND (?2 IS NULL OR a.name = ?2)
+               AND (?3 IS NULL OR f.name = ?3 COLLATE NOCASE)
              ORDER BY bm25(messages_fts), datetime(m.date) DESC, m.id DESC
-             LIMIT ?2",
+             LIMIT ?4",
         )?;
-        let rows = stmt.query_map(params![fts_query, limit], |row| {
+        let rows = stmt.query_map(params![fts_query, account, folder, limit], |row| {
             Ok(SearchHit {
                 id: row.get(0)?,
                 date: row.get(1)?,
@@ -1245,6 +1315,235 @@ password_env = "LETTERLOOM_DB_TEST_PASSWORD"
         db.upsert_message(&replacement).unwrap();
         assert_eq!(db.search_messages("replacementword", 20).unwrap().len(), 1);
         assert!(db.search_messages("uniqueword", 20).unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_messages_filtered_applies_unread_sender_subject_and_dates() {
+        let mut db = Database::open_in_memory().unwrap();
+        let (account_id, inbox) = seed(&mut db);
+        let work_id = db
+            .upsert_account(&account_cfg("work", "work@example.com"))
+            .unwrap();
+        let work_inbox = db.get_or_create_folder(work_id, "INBOX").unwrap();
+
+        let mut seen = new_message(
+            account_id,
+            inbox.id,
+            1,
+            "2025-04-15T10:00:00+00:00",
+            "Quarterly budget",
+            "one",
+        );
+        seen.from_addr = "alice@example.com".to_string();
+        seen.from_name = Some("Alice".to_string());
+        seen.flags = "\\Seen".to_string();
+        db.upsert_message(&seen).unwrap();
+
+        let mut unread_named = new_message(
+            account_id,
+            inbox.id,
+            2,
+            "2025-04-17T10:00:00+00:00",
+            "Weekly forecast",
+            "two",
+        );
+        unread_named.from_addr = "bob@example.com".to_string();
+        unread_named.from_name = Some("Bob Builder".to_string());
+        unread_named.flags = String::new();
+        db.upsert_message(&unread_named).unwrap();
+
+        let mut flagged = new_message(
+            account_id,
+            inbox.id,
+            3,
+            "2025-04-16T10:00:00+00:00",
+            "Invoice overdue",
+            "three",
+        );
+        flagged.from_addr = "carol@example.org".to_string();
+        flagged.from_name = None;
+        flagged.flags = "\\Flagged".to_string();
+        db.upsert_message(&flagged).unwrap();
+
+        let mut undated = new_message(account_id, inbox.id, 4, "", "No date message", "four");
+        undated.flags = "\\Seen".to_string();
+        db.upsert_message(&undated).unwrap();
+
+        let mut work_msg = new_message(
+            work_id,
+            work_inbox.id,
+            1,
+            "2025-04-16T12:00:00+00:00",
+            "Work budget",
+            "five",
+        );
+        work_msg.from_addr = "boss@work.example".to_string();
+        work_msg.from_name = None;
+        work_msg.flags = String::new();
+        db.upsert_message(&work_msg).unwrap();
+
+        let list = |filter: ListFilter| db.list_messages_filtered(&filter, 50).unwrap();
+
+        let unread = list(ListFilter {
+            unread: true,
+            ..ListFilter::default()
+        });
+        assert_eq!(
+            unread
+                .iter()
+                .map(|m| m.subject.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Weekly forecast", "Work budget", "Invoice overdue"]
+        );
+        assert!(unread.iter().all(|m| m.uid != 4));
+
+        let from_addr = list(ListFilter {
+            from: Some("BOB@EXAMPLE".to_string()),
+            ..ListFilter::default()
+        });
+        assert_eq!(from_addr.len(), 1);
+        assert_eq!(from_addr[0].uid, 2);
+
+        let from_name = list(ListFilter {
+            from: Some("builder".to_string()),
+            ..ListFilter::default()
+        });
+        assert_eq!(from_name.len(), 1);
+        assert_eq!(from_name[0].uid, 2);
+
+        let subject = list(ListFilter {
+            subject: Some("BUDGET".to_string()),
+            ..ListFilter::default()
+        });
+        assert_eq!(
+            subject
+                .iter()
+                .map(|m| m.subject.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Work budget", "Quarterly budget"]
+        );
+
+        let since = list(ListFilter {
+            since: Some("2025-04-16".to_string()),
+            ..ListFilter::default()
+        });
+        assert_eq!(
+            since.iter().map(|m| m.subject.as_str()).collect::<Vec<_>>(),
+            vec!["Weekly forecast", "Work budget", "Invoice overdue"]
+        );
+        assert!(since
+            .iter()
+            .all(|m| m.account == "personal" || m.account == "work"));
+
+        let before = list(ListFilter {
+            before: Some("2025-04-16".to_string()),
+            ..ListFilter::default()
+        });
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].subject, "Quarterly budget");
+
+        let window = list(ListFilter {
+            since: Some("2025-04-16".to_string()),
+            before: Some("2025-04-17".to_string()),
+            ..ListFilter::default()
+        });
+        assert_eq!(
+            window
+                .iter()
+                .map(|m| m.subject.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Work budget", "Invoice overdue"]
+        );
+
+        let combined = list(ListFilter {
+            account: Some("personal".to_string()),
+            folder: Some("inbox".to_string()),
+            unread: true,
+            from: Some("example".to_string()),
+            subject: Some("forecast".to_string()),
+            ..ListFilter::default()
+        });
+        assert_eq!(combined.len(), 1);
+        assert_eq!(combined[0].subject, "Weekly forecast");
+    }
+
+    #[test]
+    fn search_messages_filtered_by_account_and_folder() {
+        let mut db = Database::open_in_memory().unwrap();
+        let (personal_id, inbox) = seed(&mut db);
+        let archive = db.get_or_create_folder(personal_id, "Archive").unwrap();
+        let work_id = db
+            .upsert_account(&account_cfg("work", "work@example.com"))
+            .unwrap();
+        let work_inbox = db.get_or_create_folder(work_id, "INBOX").unwrap();
+
+        let mut personal_inbox = new_message(
+            personal_id,
+            inbox.id,
+            1,
+            "2025-04-15T10:00:00+00:00",
+            "Forecast personal",
+            "forecast body",
+        );
+        personal_inbox.from_addr = "alice@example.com".to_string();
+        db.upsert_message(&personal_inbox).unwrap();
+
+        let mut personal_archive = new_message(
+            personal_id,
+            archive.id,
+            1,
+            "2025-04-16T10:00:00+00:00",
+            "Forecast archived",
+            "forecast body",
+        );
+        personal_archive.from_addr = "alice@example.com".to_string();
+        db.upsert_message(&personal_archive).unwrap();
+
+        let mut work = new_message(
+            work_id,
+            work_inbox.id,
+            1,
+            "2025-04-17T10:00:00+00:00",
+            "Forecast work",
+            "forecast body",
+        );
+        work.from_addr = "boss@work.example".to_string();
+        db.upsert_message(&work).unwrap();
+
+        assert_eq!(db.search_messages("forecast", 20).unwrap().len(), 3);
+
+        let personal = db
+            .search_messages_filtered("forecast", Some("personal"), None, 20)
+            .unwrap();
+        let mut personal_subjects: Vec<&str> =
+            personal.iter().map(|h| h.subject.as_str()).collect();
+        personal_subjects.sort_unstable();
+        assert_eq!(
+            personal_subjects,
+            vec!["Forecast archived", "Forecast personal"]
+        );
+
+        let inbox_only = db
+            .search_messages_filtered("forecast", None, Some("inbox"), 20)
+            .unwrap();
+        let mut inbox_subjects: Vec<&str> = inbox_only.iter().map(|h| h.subject.as_str()).collect();
+        inbox_subjects.sort_unstable();
+        assert_eq!(inbox_subjects, vec!["Forecast personal", "Forecast work"]);
+
+        let specific = db
+            .search_messages_filtered("forecast", Some("personal"), Some("ARCHIVE"), 20)
+            .unwrap();
+        assert_eq!(specific.len(), 1);
+        assert_eq!(specific[0].subject, "Forecast archived");
+
+        assert!(db
+            .search_messages_filtered("forecast", Some("nobody"), None, 20)
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .search_messages_filtered("forecast", None, Some("Missing"), 20)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
