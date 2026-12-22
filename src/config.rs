@@ -1,18 +1,22 @@
 //! Configuration loading for `letterloom.toml`.
 //!
 //! Secrets are never stored in the configuration file: each account references
-//! an environment variable via `password_env`, and the value is read on demand.
+//! environment variables via `password_env` or an `[accounts.oauth2]` block,
+//! and the values are read on demand.
 
 use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 /// Default path of the configuration file.
 pub const DEFAULT_CONFIG_PATH: &str = "letterloom.toml";
+
+const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Top-level configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -44,9 +48,65 @@ pub struct AccountConfig {
     #[serde(default = "default_true")]
     pub smtp_tls: bool,
     pub username: String,
+    #[serde(default)]
     pub password_env: String,
+    /// Optional OAuth2 settings (IMAP/SMTP XOAUTH2 and refresh token flow).
+    #[serde(default)]
+    pub oauth2: Option<OAuth2Config>,
     #[serde(default = "default_folders")]
     pub folders: Vec<String>,
+}
+
+/// OAuth2 settings for one account. All values are names of environment
+/// variables (or the token endpoint URL); no secrets are stored in the config.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OAuth2Config {
+    /// Environment variable holding an access token. Optional when the refresh
+    /// token flow is configured.
+    #[serde(default)]
+    pub access_token_env: Option<String>,
+    /// Environment variable holding a refresh token.
+    #[serde(default)]
+    pub refresh_token_env: Option<String>,
+    /// Environment variable holding the OAuth2 client id (required for refresh).
+    #[serde(default)]
+    pub client_id_env: Option<String>,
+    /// Environment variable holding the OAuth2 client secret (optional for
+    /// public clients).
+    #[serde(default)]
+    pub client_secret_env: Option<String>,
+    /// Token endpoint URL used for the refresh token grant.
+    #[serde(default)]
+    pub token_url: Option<String>,
+}
+
+/// Resolved authentication secret for an account.
+///
+/// The secret value is never included in `Debug` output.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Credential {
+    Password(String),
+    AccessToken(String),
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Credential::Password(_) => f.write_str("Credential::Password(<redacted>)"),
+            Credential::AccessToken(_) => f.write_str("Credential::AccessToken(<redacted>)"),
+        }
+    }
+}
+
+impl Credential {
+    /// Short label describing the credential kind, never the secret itself.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Credential::Password(_) => "password",
+            Credential::AccessToken(_) => "oauth2",
+        }
+    }
 }
 
 fn default_database() -> String {
@@ -94,6 +154,190 @@ impl AccountConfig {
             );
         }
         Ok(value)
+    }
+
+    /// Resolves the authentication credential for this account.
+    ///
+    /// Without an `oauth2` block the password is read from `password_env`. With
+    /// an `oauth2` block, a token from `access_token_env` is used when that
+    /// environment variable is set and non-empty; otherwise the refresh token
+    /// flow is attempted. Secrets are never included in error messages.
+    pub fn credential(&self) -> Result<Credential> {
+        let Some(oauth2) = &self.oauth2 else {
+            return Ok(Credential::Password(self.password()?));
+        };
+
+        let access_token_env = non_empty_name(&oauth2.access_token_env);
+        if let Some(var) = access_token_env {
+            if let Some(token) = env_non_empty(var) {
+                return Ok(Credential::AccessToken(token));
+            }
+        }
+
+        let refresh_token_env = non_empty_name(&oauth2.refresh_token_env);
+        let client_id_env = non_empty_name(&oauth2.client_id_env);
+        let token_url = non_empty_name(&oauth2.token_url);
+
+        let (Some(refresh_token_env), Some(client_id_env), Some(token_url)) =
+            (refresh_token_env, client_id_env, token_url)
+        else {
+            let mut missing = Vec::new();
+            if refresh_token_env.is_none() {
+                missing.push("refresh_token_env");
+            }
+            if client_id_env.is_none() {
+                missing.push("client_id_env");
+            }
+            if token_url.is_none() {
+                missing.push("token_url");
+            }
+            let access_reason = match access_token_env {
+                Some(var) => format!("environment variable '{var}' is not set or empty"),
+                None => "no access_token_env is configured".to_string(),
+            };
+            bail!(
+                "account '{}': OAuth2 access token is unavailable ({}) and the refresh flow is incomplete (missing {})",
+                self.name,
+                access_reason,
+                missing.join(", ")
+            );
+        };
+
+        let refresh_token = required_env(refresh_token_env, &self.name, "refresh token")?;
+        let client_id = required_env(client_id_env, &self.name, "client_id")?;
+        let client_secret = match non_empty_name(&oauth2.client_secret_env) {
+            Some(var) => Some(required_env(var, &self.name, "client_secret")?),
+            None => None,
+        };
+
+        let token = refresh_access_token(
+            token_url,
+            &refresh_token,
+            &client_id,
+            client_secret.as_deref(),
+        )
+        .with_context(|| format!("account '{}': OAuth2 token refresh failed", self.name))?;
+        Ok(Credential::AccessToken(token))
+    }
+}
+
+fn non_empty_name(value: &Option<String>) -> Option<&str> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+fn env_non_empty(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+fn required_env(name: &str, account: &str, what: &str) -> Result<String> {
+    match env::var(name) {
+        Ok(value) if !value.is_empty() => Ok(value),
+        Ok(_) => bail!(
+            "environment variable '{}' for the OAuth2 {what} of account '{account}' is empty",
+            name
+        ),
+        Err(_) => bail!(
+            "environment variable '{}' for the OAuth2 {what} of account '{account}' is not set (or is not valid UTF-8)",
+            name
+        ),
+    }
+}
+
+#[derive(serde::Serialize)]
+struct TokenRefreshForm<'a> {
+    grant_type: &'a str,
+    refresh_token: &'a str,
+    client_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_secret: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: Option<String>,
+}
+
+/// Exchanges an OAuth2 refresh token for an access token.
+///
+/// Sends a form-encoded POST body (`grant_type=refresh_token`, `refresh_token`,
+/// `client_id` and, when supplied, `client_secret`) and expects a JSON response
+/// containing `access_token`. Error messages never include the supplied secrets
+/// or the raw response body.
+pub fn refresh_access_token(
+    token_url: &str,
+    refresh_token: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+) -> Result<String> {
+    let token_url = token_url.trim();
+    if token_url.is_empty() {
+        bail!("OAuth2 token_url must not be empty");
+    }
+
+    let form = TokenRefreshForm {
+        grant_type: "refresh_token",
+        refresh_token,
+        client_id,
+        client_secret,
+    };
+    let client = reqwest::blocking::Client::builder()
+        .timeout(TOKEN_REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("failed to build HTTP client for OAuth2 token refresh")?;
+
+    let response = client
+        .post(token_url)
+        .form(&form)
+        .send()
+        .map_err(|err| {
+            anyhow::anyhow!("OAuth2 token refresh request to '{token_url}' failed: {err}")
+        })?;
+
+    let status = response.status();
+    let body = response
+        .text()
+        .context("failed to read OAuth2 token refresh response")?;
+
+    if !status.is_success() {
+        match token_error_code(&body) {
+            Some(code) => bail!(
+                "OAuth2 token refresh failed with HTTP {} ({code})",
+                status.as_u16()
+            ),
+            None => bail!("OAuth2 token refresh failed with HTTP {}", status.as_u16()),
+        }
+    }
+
+    let parsed: TokenResponse =
+        serde_json::from_str(&body).context("OAuth2 token refresh response is not valid JSON")?;
+    match parsed.access_token {
+        Some(token) if !token.is_empty() => Ok(token),
+        _ => bail!("OAuth2 token refresh response did not contain a non-empty access_token"),
+    }
+}
+
+/// Extracts a short, safe `error` code from an OAuth2 error response. The raw
+/// response body is never included in error messages.
+fn token_error_code(body: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct ErrorBody {
+        error: Option<String>,
+    }
+    let parsed: ErrorBody = serde_json::from_str(body).ok()?;
+    let error = parsed.error?;
+    let sanitized: String = error
+        .chars()
+        .take(64)
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .collect();
+    if sanitized.is_empty() {
+        None
+    } else {
+        Some(sanitized)
     }
 }
 
@@ -147,9 +391,9 @@ impl Config {
             if account.username.trim().is_empty() {
                 bail!("config: account '{}' has an empty username", account.name);
             }
-            if account.password_env.trim().is_empty() {
+            if account.password_env.trim().is_empty() && account.oauth2.is_none() {
                 bail!(
-                    "config: account '{}' has an empty password_env",
+                    "config: account '{}' must set password_env or provide an oauth2 block",
                     account.name
                 );
             }

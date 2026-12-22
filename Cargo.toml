@@ -25,6 +25,7 @@ clap = { version = "4.5", features = ["derive"] }
 futures-util = "0.3"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls-tls", "hostname"] }
 mail-parser = { version = "0.11", features = ["full_encoding"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -37,6 +38,8 @@ webpki-roots = "1.0"
 
 [dev-dependencies]
 tempfile = "3.15"
+tokio = { version = "1.40", features = ["rt-multi-thread"] }
+wiremock = "0.6"
 
 [profile.release]
 lto = "thin"

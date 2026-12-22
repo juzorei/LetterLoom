@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use lettre::message::{header::ContentType, Mailbox, MultiPart};
-use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::authentication::{Credentials, Mechanism, DEFAULT_MECHANISMS};
 use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{Message, SmtpTransport, Transport};
 
-use crate::config::AccountConfig;
+use crate::config::{AccountConfig, Credential};
 
 const SMTP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -189,13 +189,31 @@ pub fn prepare(account: &AccountConfig, req: &SendRequest) -> Result<PreparedMes
     })
 }
 
+/// Chooses lettre credentials and authentication mechanisms for a resolved
+/// credential.
+///
+/// Passwords use the default PLAIN/LOGIN mechanisms. Access tokens are passed
+/// to the server through XOAUTH2 (`user=...\x01auth=Bearer ...\x01\x01`).
+pub fn smtp_auth(username: &str, credential: &Credential) -> (Credentials, Vec<Mechanism>) {
+    match credential {
+        Credential::Password(password) => (
+            Credentials::new(username.to_string(), password.clone()),
+            DEFAULT_MECHANISMS.to_vec(),
+        ),
+        Credential::AccessToken(token) => (
+            Credentials::new(username.to_string(), token.clone()),
+            vec![Mechanism::Xoauth2],
+        ),
+    }
+}
+
 /// Sends a prepared message using the account's SMTP settings.
 ///
 /// Certificate verification is always enabled (rustls + webpki roots).
 /// Returns the SMTP server's response line on success.
 pub fn send_prepared(
     account: &AccountConfig,
-    password: &str,
+    credential: &Credential,
     prepared: &PreparedMessage,
 ) -> Result<String> {
     let mode = tls_mode(account)?;
@@ -216,11 +234,10 @@ pub fn send_prepared(
         });
     }
 
+    let (credentials, mechanisms) = smtp_auth(&account.username, credential);
     let mailer = builder
-        .credentials(Credentials::new(
-            account.username.clone(),
-            password.to_string(),
-        ))
+        .credentials(credentials)
+        .authentication(mechanisms)
         .timeout(Some(SMTP_TIMEOUT))
         .build();
 
@@ -263,6 +280,7 @@ mod tests {
             smtp_tls: tls,
             username: "me@example.com".to_string(),
             password_env: "LETTERLOOM_SMTP_TEST_PASSWORD".to_string(),
+            oauth2: None,
             folders: vec!["INBOX".to_string()],
         }
     }
@@ -382,9 +400,13 @@ mod tests {
     fn plaintext_remote_send_is_refused_before_connecting() {
         let acc = account("smtp.example.com", 2525, false);
         let prepared = prepare(&acc, &plain_request()).unwrap();
-        let err = send_prepared(&acc, "unused", &prepared)
-            .unwrap_err()
-            .to_string();
+        let err = send_prepared(
+            &acc,
+            &Credential::Password("unused".to_string()),
+            &prepared,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("loopback"));
     }
 

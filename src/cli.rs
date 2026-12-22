@@ -417,8 +417,8 @@ fn cmd_send(config: &Config, args: SendArgs) -> Result<()> {
         return Ok(());
     }
 
-    let password = account.password()?;
-    let response = send_prepared(account, &password, &prepared)?;
+    let credential = account.credential()?;
+    let response = send_prepared(account, &credential, &prepared)?;
     println!(
         "Message sent: {} -> {} ({})",
         prepared.envelope_from(),

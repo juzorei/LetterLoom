@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use async_imap::types::Flag;
-use async_imap::Session;
+use async_imap::{Authenticator, Session};
 use futures_util::TryStreamExt;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -18,7 +18,7 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
 
-use crate::config::{AccountConfig, Config};
+use crate::config::{AccountConfig, Config, Credential};
 use crate::db::{Database, NewMessage};
 use crate::mime::parse_message;
 
@@ -123,6 +123,43 @@ where
         .join(" ")
 }
 
+/// SASL authenticator for the IMAP `XOAUTH2` mechanism.
+pub struct XOAuth2Authenticator<'a> {
+    username: &'a str,
+    access_token: &'a str,
+}
+
+impl<'a> XOAuth2Authenticator<'a> {
+    pub fn new(username: &'a str, access_token: &'a str) -> Self {
+        Self {
+            username,
+            access_token,
+        }
+    }
+
+    fn initial_response(&self) -> String {
+        format!(
+            "user={}\x01auth=Bearer {}\x01\x01",
+            self.username, self.access_token
+        )
+    }
+}
+
+impl Authenticator for XOAuth2Authenticator<'_> {
+    type Response = Vec<u8>;
+
+    fn process(&mut self, challenge: &[u8]) -> Self::Response {
+        if challenge.is_empty() {
+            self.initial_response().into_bytes()
+        } else {
+            // A non-empty challenge after the initial response is an error
+            // from the server (typically base64 JSON). An empty reply lets the
+            // server fail the exchange instead of retrying authentication.
+            Vec::new()
+        }
+    }
+}
+
 /// Uses the *ring* crypto provider, which builds without external toolchains
 /// (important for Windows). rustls 0.23.48+ deprecates it because it lacks
 /// post-quantum key exchange; that is acceptable for LetterLoom 1.0.
@@ -133,7 +170,7 @@ fn tls_crypto_provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
 
 async fn connect_session(
     account: &AccountConfig,
-    password: &str,
+    credential: &Credential,
 ) -> Result<Session<tokio_rustls::client::TlsStream<TcpStream>>> {
     if !account.imap_tls {
         bail!(
@@ -187,19 +224,37 @@ async fn connect_session(
         bail!("IMAP server {host}:{port} closed the connection before sending a greeting");
     }
 
-    let session = timeout(
-        CONNECT_TIMEOUT,
-        client.login(account.username.as_str(), password),
-    )
-    .await
-    .with_context(|| format!("IMAP login to {host}:{port} timed out"))?
-    .map_err(|(err, _client)| err)
-    .with_context(|| {
-        format!(
-            "IMAP login failed for account '{}' (check username, password and server settings)",
-            account.name
+    let session = match credential {
+        Credential::Password(password) => timeout(
+            CONNECT_TIMEOUT,
+            client.login(account.username.as_str(), password),
         )
-    })?;
+        .await
+        .with_context(|| format!("IMAP login to {host}:{port} timed out"))?
+        .map_err(|(err, _client)| err)
+        .with_context(|| {
+            format!(
+                "IMAP login failed for account '{}' (check username, password and server settings)",
+                account.name
+            )
+        })?,
+        Credential::AccessToken(token) => {
+            let authenticator = XOAuth2Authenticator::new(account.username.as_str(), token);
+            timeout(
+                CONNECT_TIMEOUT,
+                client.authenticate("XOAUTH2", authenticator),
+            )
+            .await
+            .with_context(|| format!("IMAP XOAUTH2 authentication to {host}:{port} timed out"))?
+            .map_err(|(err, _client)| err)
+            .with_context(|| {
+                format!(
+                    "IMAP XOAUTH2 authentication failed for account '{}' (check the OAuth2 access token and server settings)",
+                    account.name
+                )
+            })?
+        }
+    };
     Ok(session)
 }
 
@@ -218,7 +273,7 @@ pub fn sync_account(
     if limit == Some(0) {
         bail!("--limit must be at least 1");
     }
-    let password = account.password()?;
+    let credential = account.credential()?;
     let account_id = db.upsert_account(account)?;
 
     let folders: Vec<String> = match folder_override {
@@ -234,7 +289,12 @@ pub fn sync_account(
         .build()
         .context("failed to start async runtime for IMAP")?;
     runtime.block_on(sync_account_async(
-        db, account_id, account, &password, &folders, limit,
+        db,
+        account_id,
+        account,
+        &credential,
+        &folders,
+        limit,
     ))
 }
 
@@ -242,11 +302,11 @@ async fn sync_account_async(
     db: &mut Database,
     account_id: i64,
     account: &AccountConfig,
-    password: &str,
+    credential: &Credential,
     folders: &[String],
     limit: Option<usize>,
 ) -> Result<Vec<SyncReport>> {
-    let mut session = connect_session(account, password).await?;
+    let mut session = connect_session(account, credential).await?;
     let outcome: Result<Vec<SyncReport>> = async {
         let mut reports = Vec::with_capacity(folders.len());
         for folder in folders {
@@ -496,6 +556,7 @@ password_env = "WORK_PASSWORD"
             smtp_tls: true,
             username: "me@example.com".to_string(),
             password_env: "LETTERLOOM_NEVER_SET_PASSWORD".to_string(),
+            oauth2: None,
             folders: vec!["INBOX".to_string()],
         };
         let err = sync_account(&mut db, &account, None, Some(0)).unwrap_err();
