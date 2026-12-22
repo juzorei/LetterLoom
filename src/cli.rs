@@ -74,6 +74,9 @@ pub struct SyncArgs {
     /// Maximum number of new messages to fetch per folder.
     #[arg(long, value_name = "N", value_parser = parse_limit)]
     pub limit: Option<usize>,
+    /// Delete local messages whose UID no longer exists on the server.
+    #[arg(long)]
+    pub prune: bool,
 }
 
 #[derive(Debug, Args)]
@@ -241,16 +244,24 @@ fn cmd_sync(config: &Config, db_path: &Path, args: SyncArgs) -> Result<()> {
     let mut db = Database::open(db_path)?;
     let mut failures = 0usize;
     for account in accounts {
-        match sync_account(&mut db, account, args.folder.as_deref(), args.limit) {
+        match sync_account(
+            &mut db,
+            account,
+            args.folder.as_deref(),
+            args.limit,
+            args.prune,
+        ) {
             Ok(reports) => {
                 for report in reports {
                     println!(
-                        "account={} folder={} fetched={} stored={} skipped={} uidvalidity={} last_uid={}{}",
+                        "account={} folder={} fetched={} stored={} skipped={} flags_updated={} pruned={} uidvalidity={} last_uid={}{}",
                         report.account,
                         report.folder,
                         report.fetched,
                         report.stored,
                         report.skipped,
+                        report.flags_updated,
+                        report.pruned,
                         report.uidvalidity,
                         report.last_uid,
                         if report.uidvalidity_reset {

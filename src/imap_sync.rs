@@ -4,6 +4,7 @@
 //! handling are pure functions covered by unit tests. Real IMAP behavior can
 //! only be verified against a live mailbox.
 
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,6 +40,11 @@ pub struct SyncReport {
     pub stored: usize,
     /// Messages that were skipped (expunged, missing body or unparseable MIME).
     pub skipped: usize,
+    /// Number of stored messages whose flags were refreshed from the server.
+    pub flags_updated: usize,
+    /// Number of local messages deleted because their UID was missing on the
+    /// server (`--prune`).
+    pub pruned: usize,
     /// True when a UIDVALIDITY change forced a folder reset before syncing.
     pub uidvalidity_reset: bool,
     /// Human-readable warnings collected while syncing.
@@ -121,6 +127,132 @@ where
         .map(|flag| flag_to_string(&flag))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Normalizes a whitespace-separated flag list: sorts tokens and removes
+/// duplicates (`"\\Seen  \\Flagged \\Seen"` -> `"\\Flagged \\Seen"`).
+fn normalize_flags(flags: &str) -> String {
+    let mut tokens: Vec<&str> = flags.split_whitespace().collect();
+    tokens.sort_unstable();
+    tokens.dedup();
+    tokens.join(" ")
+}
+
+/// Compares two flag lists as case-insensitive token sets. IMAP flags are
+/// case-insensitive and servers may return them in any order.
+fn same_flag_set(left: &str, right: &str) -> bool {
+    fn canonical(flags: &str) -> Vec<String> {
+        let mut tokens: Vec<String> = flags
+            .split_whitespace()
+            .map(|token| token.to_ascii_lowercase())
+            .collect();
+        tokens.sort_unstable();
+        tokens.dedup();
+        tokens
+    }
+    canonical(left) == canonical(right)
+}
+
+/// Converts `(uid, flags)` fetch results from the server into a UID-sorted,
+/// de-duplicated list. Entries without a UID (unsolicited or malformed
+/// responses) are ignored; for duplicate UIDs the last entry wins.
+pub fn parse_uid_flags<I>(responses: I) -> Vec<(u32, String)>
+where
+    I: IntoIterator<Item = (Option<u32>, String)>,
+{
+    let mut by_uid: BTreeMap<u32, String> = BTreeMap::new();
+    for (uid, flags) in responses {
+        if let Some(uid) = uid {
+            by_uid.insert(uid, normalize_flags(&flags));
+        }
+    }
+    by_uid.into_iter().collect()
+}
+
+/// Computes which already stored messages need a `flags` update to match the
+/// server state. Only local UIDs that are present on the server with a
+/// different flag set are returned, ordered by UID. Remote-only UIDs are new
+/// messages handled by the regular fetch path and are ignored here.
+pub fn plan_flag_updates(
+    local: &[(u32, String)],
+    remote: &[(u32, String)],
+) -> Vec<(u32, String)> {
+    let local_by_uid: BTreeMap<u32, &str> = local
+        .iter()
+        .map(|(uid, flags)| (*uid, flags.as_str()))
+        .collect();
+    let remote_by_uid: BTreeMap<u32, &str> = remote
+        .iter()
+        .map(|(uid, flags)| (*uid, flags.as_str()))
+        .collect();
+    let mut updates = Vec::new();
+    for (uid, remote_flags) in remote_by_uid {
+        match local_by_uid.get(&uid) {
+            Some(local_flags) if same_flag_set(local_flags, remote_flags) => {}
+            Some(_) => updates.push((uid, normalize_flags(remote_flags))),
+            None => {}
+        }
+    }
+    updates
+}
+
+/// Returns locally stored UIDs that are no longer present on the server,
+/// sorted ascending.
+///
+/// Safety rule: when `remote_uids` is empty, nothing is pruned. An empty
+/// server response can mean that the mailbox state could not be reported
+/// properly; deleting the entire local folder in that case would be
+/// destructive. Consequently `--prune` never empties a folder whose server
+/// copy is reported as empty.
+pub fn uids_to_prune(local_uids: &[u32], remote_uids: &[u32]) -> Vec<u32> {
+    if remote_uids.is_empty() {
+        return Vec::new();
+    }
+    let remote: HashSet<u32> = remote_uids.iter().copied().collect();
+    let local: HashSet<u32> = local_uids.iter().copied().collect();
+    let mut prune: Vec<u32> = local
+        .into_iter()
+        .filter(|uid| !remote.contains(uid))
+        .collect();
+    prune.sort_unstable();
+    prune
+}
+
+/// Fetches the current `(uid, flags)` list for every message of the selected
+/// folder using `UID FETCH 1:* (UID FLAGS)`.
+async fn fetch_remote_uid_flags<T>(
+    session: &mut Session<T>,
+    folder_name: &str,
+    account_name: &str,
+) -> Result<Vec<(u32, String)>>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let fetches: Vec<async_imap::types::Fetch> = {
+        let stream = timeout(IO_TIMEOUT, session.uid_fetch("1:*", "(UID FLAGS)"))
+            .await
+            .with_context(|| format!("IMAP UID FETCH flags in '{folder_name}' timed out"))?
+            .with_context(|| {
+                format!(
+                    "IMAP UID FETCH flags failed in folder '{folder_name}' (account '{account_name}')"
+                )
+            })?;
+        timeout(IO_TIMEOUT, stream.try_collect::<Vec<_>>())
+            .await
+            .with_context(|| {
+                format!("IMAP UID FETCH flags in '{folder_name}' timed out while reading")
+            })?
+            .with_context(|| {
+                format!(
+                    "IMAP UID FETCH flags failed while reading in folder '{folder_name}' (account '{account_name}')"
+                )
+            })?
+    };
+    Ok(parse_uid_flags(
+        fetches
+            .iter()
+            .map(|fetch| (fetch.uid, format_flags(fetch.flags()))),
+    ))
 }
 
 /// SASL authenticator for the IMAP `XOAUTH2` mechanism.
@@ -269,6 +401,7 @@ pub fn sync_account(
     account: &AccountConfig,
     folder_override: Option<&str>,
     limit: Option<usize>,
+    prune: bool,
 ) -> Result<Vec<SyncReport>> {
     if limit == Some(0) {
         bail!("--limit must be at least 1");
@@ -295,6 +428,7 @@ pub fn sync_account(
         &credential,
         &folders,
         limit,
+        prune,
     ))
 }
 
@@ -305,12 +439,22 @@ async fn sync_account_async(
     credential: &Credential,
     folders: &[String],
     limit: Option<usize>,
+    prune: bool,
 ) -> Result<Vec<SyncReport>> {
     let mut session = connect_session(account, credential).await?;
     let outcome: Result<Vec<SyncReport>> = async {
         let mut reports = Vec::with_capacity(folders.len());
         for folder in folders {
-            let report = sync_folder(&mut session, db, account_id, account, folder, limit).await?;
+            let report = sync_folder(
+                &mut session,
+                db,
+                account_id,
+                account,
+                folder,
+                limit,
+                prune,
+            )
+            .await?;
             reports.push(report);
         }
         Ok(reports)
@@ -327,6 +471,7 @@ async fn sync_folder<T>(
     account: &AccountConfig,
     folder_name: &str,
     limit: Option<usize>,
+    prune: bool,
 ) -> Result<SyncReport>
 where
     T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
@@ -460,6 +605,42 @@ where
 
     db.update_folder_progress(folder.id, uidvalidity, i64::from(last_uid))?;
 
+    // Refresh flags for already stored messages and, when requested, remove
+    // local messages that no longer exist on the server. Failures here are
+    // reported as warnings so that new-message syncing is not lost.
+    let mut flags_updated = 0usize;
+    let mut pruned = 0usize;
+    match fetch_remote_uid_flags(session, folder_name, &account.name).await {
+        Ok(remote_flags) => {
+            let local_flags = db.folder_message_flags(folder.id)?;
+            let updates = plan_flag_updates(&local_flags, &remote_flags);
+            flags_updated = db.apply_flag_updates(folder.id, &updates)?;
+
+            if prune {
+                let local_uids: Vec<u32> =
+                    local_flags.iter().map(|(uid, _)| *uid).collect();
+                let remote_uids: Vec<u32> =
+                    remote_flags.iter().map(|(uid, _)| *uid).collect();
+                if remote_uids.is_empty() && !local_uids.is_empty() {
+                    warnings.push(format!(
+                        "prune skipped: server reported no messages in folder '{folder_name}', local messages kept"
+                    ));
+                } else {
+                    let to_prune = uids_to_prune(&local_uids, &remote_uids);
+                    if !to_prune.is_empty() {
+                        pruned = db.delete_messages_by_uid(folder.id, &to_prune)?;
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            warnings.push(format!(
+                "could not refresh flags from server ({err:#}); flag updates{} skipped",
+                if prune { " and prune" } else { "" }
+            ));
+        }
+    }
+
     Ok(SyncReport {
         account: account.name.clone(),
         folder: folder_name.to_string(),
@@ -468,6 +649,8 @@ where
         fetched,
         stored,
         skipped,
+        flags_updated,
+        pruned,
         uidvalidity_reset,
         warnings,
     })
@@ -559,7 +742,7 @@ password_env = "WORK_PASSWORD"
             oauth2: None,
             folders: vec!["INBOX".to_string()],
         };
-        let err = sync_account(&mut db, &account, None, Some(0)).unwrap_err();
+        let err = sync_account(&mut db, &account, None, Some(0), false).unwrap_err();
         assert!(err.to_string().contains("at least 1"));
     }
 
