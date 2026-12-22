@@ -6,6 +6,7 @@
 pub mod cli;
 pub mod config;
 pub mod db;
+pub mod export;
 pub mod imap_sync;
 pub mod mcp;
 pub mod mime;

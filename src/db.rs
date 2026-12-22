@@ -759,51 +759,99 @@ impl Database {
                  JOIN folders f ON f.id = m.folder_id
                  WHERE m.id = ?1",
                 [id],
-                |row| {
-                    Ok(MessageDetail {
-                        id: row.get(0)?,
-                        account_id: row.get(1)?,
-                        folder_id: row.get(2)?,
-                        account: row.get(3)?,
-                        folder: row.get(4)?,
-                        uid: row.get(5)?,
-                        message_id: row.get(6)?,
-                        subject: row.get(7)?,
-                        from_addr: row.get(8)?,
-                        from_name: row.get(9)?,
-                        to_addrs: row.get(10)?,
-                        cc_addrs: row.get(11)?,
-                        date: row.get(12)?,
-                        flags: row.get(13)?,
-                        body_text: row.get(14)?,
-                        body_html: row.get(15)?,
-                        has_attachments: row.get::<_, i64>(16)? != 0,
-                        attachments: Vec::new(),
-                    })
-                },
+                message_detail_from_row,
             )
             .optional()?;
 
         let Some(mut detail) = detail else {
             return Ok(None);
         };
-
-        let mut stmt = self.conn.prepare(
-            "SELECT id, filename, content_type, size
-             FROM attachments
-             WHERE message_id = ?1
-             ORDER BY id",
-        )?;
-        let rows = stmt.query_map([id], |row| {
-            Ok(Attachment {
-                id: row.get(0)?,
-                filename: row.get(1)?,
-                content_type: row.get(2)?,
-                size: row.get(3)?,
-            })
-        })?;
-        detail.attachments = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        detail.attachments = load_attachments(&self.conn, id)?;
         Ok(Some(detail))
+    }
+
+    /// Returns every message matching the optional account (exact) and folder
+    /// (case-insensitive) filters, ordered by date then local id (oldest
+    /// first), with full body text and attachment metadata. Unlike
+    /// [`Database::list_messages`] this method is not capped at 1000 rows.
+    pub fn export_messages(
+        &self,
+        account: Option<&str>,
+        folder: Option<&str>,
+    ) -> Result<Vec<MessageDetail>> {
+        let mut messages = {
+            let mut stmt = self.conn.prepare(
+                "SELECT m.id, m.account_id, m.folder_id, a.name, f.name, m.uid, m.message_id,
+                        m.subject, m.from_addr, m.from_name, m.to_addrs, m.cc_addrs, m.date,
+                        m.flags, m.body_text, m.body_html, m.has_attachments
+                 FROM messages m
+                 JOIN accounts a ON a.id = m.account_id
+                 JOIN folders f ON f.id = m.folder_id
+                 WHERE (?1 IS NULL OR a.name = ?1)
+                   AND (?2 IS NULL OR f.name = ?2 COLLATE NOCASE)
+                 ORDER BY datetime(m.date) ASC, m.id ASC",
+            )?;
+            let rows = stmt.query_map(params![account, folder], message_detail_from_row)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .context("failed to export messages")?
+        };
+        for message in &mut messages {
+            message.attachments = load_attachments(&self.conn, message.id)?;
+        }
+        Ok(messages)
+    }
+
+    /// Returns `(uid, flags)` for every stored message in a folder, ordered by
+    /// UID.
+    pub fn folder_message_flags(&self, folder_id: i64) -> Result<Vec<(u32, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT uid, flags FROM messages WHERE folder_id = ?1 ORDER BY uid")?;
+        let rows = stmt.query_map([folder_id], |row| {
+            let uid: i64 = row.get(0)?;
+            Ok((u32::try_from(uid).unwrap_or(0), row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("failed to read folder message flags")
+    }
+
+    /// Applies `(uid, flags)` updates to stored messages of a folder and
+    /// returns how many rows were changed. Unknown UIDs are ignored.
+    pub fn apply_flag_updates(&mut self, folder_id: i64, updates: &[(u32, String)]) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut changed = 0usize;
+        for (uid, flags) in updates {
+            changed += tx.execute(
+                "UPDATE messages SET flags = ?1 WHERE folder_id = ?2 AND uid = ?3",
+                params![flags.as_str(), folder_id, i64::from(*uid)],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Deletes messages of a folder by UID, removing their FTS entries and
+    /// (through `ON DELETE CASCADE`) their attachments. Returns the number of
+    /// deleted messages; unknown UIDs are ignored.
+    pub fn delete_messages_by_uid(&mut self, folder_id: i64, uids: &[u32]) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut deleted = 0usize;
+        for uid in uids {
+            let id: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM messages WHERE folder_id = ?1 AND uid = ?2",
+                    params![folder_id, i64::from(*uid)],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(id) = id {
+                delete_message_from_fts(&tx, id)?;
+                tx.execute("DELETE FROM messages WHERE id = ?1", [id])?;
+                deleted += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
     }
 
     /// Return attachment metadata and contents by attachment id.
@@ -825,6 +873,50 @@ impl Database {
             .optional()?;
         Ok(row)
     }
+}
+
+/// Maps a message row selected with the full column list to `MessageDetail`.
+fn message_detail_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageDetail> {
+    Ok(MessageDetail {
+        id: row.get(0)?,
+        account_id: row.get(1)?,
+        folder_id: row.get(2)?,
+        account: row.get(3)?,
+        folder: row.get(4)?,
+        uid: row.get(5)?,
+        message_id: row.get(6)?,
+        subject: row.get(7)?,
+        from_addr: row.get(8)?,
+        from_name: row.get(9)?,
+        to_addrs: row.get(10)?,
+        cc_addrs: row.get(11)?,
+        date: row.get(12)?,
+        flags: row.get(13)?,
+        body_text: row.get(14)?,
+        body_html: row.get(15)?,
+        has_attachments: row.get::<_, i64>(16)? != 0,
+        attachments: Vec::new(),
+    })
+}
+
+/// Loads attachment metadata (never the contents) for one message.
+fn load_attachments(conn: &Connection, message_id: i64) -> Result<Vec<Attachment>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, filename, content_type, size
+         FROM attachments
+         WHERE message_id = ?1
+         ORDER BY id",
+    )?;
+    let rows = stmt.query_map([message_id], |row| {
+        Ok(Attachment {
+            id: row.get(0)?,
+            filename: row.get(1)?,
+            content_type: row.get(2)?,
+            size: row.get(3)?,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("failed to load attachment metadata")
 }
 
 /// Removes one message's tokens from the external-content FTS5 index using the

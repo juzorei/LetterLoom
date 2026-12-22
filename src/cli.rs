@@ -8,6 +8,7 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::config::Config;
 use crate::db::{Database, MessageDetail};
+use crate::export::{render_export, ExportFormat};
 use crate::imap_sync::{select_accounts, sync_account};
 use crate::mcp;
 use crate::sanitize::{html_to_text, sanitize_html};
@@ -48,6 +49,8 @@ pub enum Command {
     Show(ShowArgs),
     /// Download an attachment by its id (shown by `show`).
     Download(DownloadArgs),
+    /// Export indexed messages as mbox or JSON Lines.
+    Export(ExportArgs),
     /// Send a message via SMTP.
     Send(SendArgs),
     /// Run the MCP stdio server (read-only tools).
@@ -111,6 +114,22 @@ pub struct DownloadArgs {
     /// Destination file path.
     #[arg(long, value_name = "PATH")]
     pub output: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct ExportArgs {
+    /// Output format.
+    #[arg(long, value_enum, default_value = "mbox")]
+    pub format: ExportFormat,
+    /// Destination file path (default: stdout). Parent directories are created.
+    #[arg(long, value_name = "PATH")]
+    pub output: Option<PathBuf>,
+    /// Only messages of this account.
+    #[arg(long, value_name = "NAME")]
+    pub account: Option<String>,
+    /// Only messages in this folder.
+    #[arg(long, value_name = "FOLDER")]
+    pub folder: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -178,6 +197,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Search(args) => cmd_search(&db_path, args),
         Command::Show(args) => cmd_show(&db_path, args),
         Command::Download(args) => cmd_download(&db_path, args),
+        Command::Export(args) => cmd_export(&db_path, args),
         Command::Send(args) => cmd_send(&config, args),
         Command::Mcp => mcp::serve_stdio(&config, &db_path),
     }
@@ -324,6 +344,49 @@ fn cmd_download(db_path: &Path, args: DownloadArgs) -> Result<()> {
         args.attachment_id,
         args.output.display()
     );
+    Ok(())
+}
+
+fn cmd_export(db_path: &Path, args: ExportArgs) -> Result<()> {
+    if args
+        .folder
+        .as_deref()
+        .is_some_and(|folder| folder.trim().is_empty())
+    {
+        bail!("--folder must not be empty");
+    }
+    let db = Database::open(db_path)?;
+    let messages = db.export_messages(args.account.as_deref(), args.folder.as_deref())?;
+    let rendered = render_export(&messages, args.format)?;
+    match args.output {
+        Some(path) => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).with_context(|| {
+                        format!(
+                            "failed to create export directory '{}'",
+                            parent.display()
+                        )
+                    })?;
+                }
+            }
+            fs::write(&path, rendered.as_bytes())
+                .with_context(|| format!("failed to write {}", path.display()))?;
+            println!(
+                "exported {} message(s) as {} -> {}",
+                messages.len(),
+                args.format.label(),
+                path.display()
+            );
+        }
+        None => {
+            use std::io::Write;
+            let stdout = std::io::stdout();
+            let mut lock = stdout.lock();
+            lock.write_all(rendered.as_bytes())?;
+            lock.flush()?;
+        }
+    }
     Ok(())
 }
 
