@@ -3,6 +3,15 @@
 All notable changes to LetterLoom are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+- `export` and `download` refuse to overwrite read-only files, SQLite files or their aliases and replace the destination only after a successful write to a temporary file in the same directory.
+- IMAP sync uses `EXAMINE` and `BODY.PEEK[]` to avoid marking messages as read. It requires a complete body for the requested UID and a matching tagged `OK` before storing mail. Interrupted commands end the session.
+- MIME parse errors no longer block later messages. Sync retries the first gap without re-fetching stored messages, and `--limit` counts only newly stored messages.
+- `--prune` requires a separate, nonempty `UID SEARCH ALL` with a matching tagged `OK`. Failed or incomplete searches and results containing UID `0` cannot trigger deletion or advance the sync cursor.
+- mbox `Date` headers now use RFC 2822 for dates stored as RFC 3339, preserving the original offset.
+
 ## [1.0.0] - 2026-12-23
 
 ### Added

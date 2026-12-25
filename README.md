@@ -135,7 +135,15 @@ Global options:
 - `--config PATH` selects the TOML configuration file (default `letterloom.toml`).
 - `--json` can be placed before or after the subcommand and emits one JSON document on stdout for `account list`, `sync`, `list`, `search`, `show`, `stats`, `mark`, `delete` and `doctor`. Warnings and progress go to stderr. `doctor --json` exits non-zero only when it finds database/config problems; missing credential environment variables are reported as warnings.
 
-`mark` and `delete` never push changes to the mail server. `delete` removes the local row, FTS entry and stored attachment rows after requiring `--yes`; running `sync` again can fetch the message back from the server if it still exists there.
+`sync` opens folders read-only with `EXAMINE` and requests `BODY.PEEK[]` so that downloading mail does not mark it as read. It accepts only a complete `BODY[]` for the requested UID after the matching tagged `OK`. A missing or partial body (including `BODY[]<0>`) stops new downloads for that folder with a warning. A rejected message fetch, disconnect or timeout ends the session.
+
+If a complete message fails MIME parsing, `sync` warns and continues with later UIDs. The `last_uid` cursor stays before the first unprocessed message. The next sync retries that message without downloading already stored messages again. `--limit N` counts newly stored messages per folder, not fetch attempts, so even `--limit 1` lets later mail through.
+
+`sync --prune` checks a separate `UID SEARCH ALL`, not the flag refresh. It removes missing local UIDs only after receiving a nonempty search result and a matching tagged `OK`. Any search result containing UID `0` is invalid, even alongside valid UIDs. An invalid, empty, missing or incomplete result never triggers deletion. A change in `UIDVALIDITY` still resets the folder independently of pruning.
+
+`export --output` and `download --output` write a temporary file in the destination directory and replace the destination only after a successful write and sync. They reject read-only files, symbolic links, the active SQLite database and its `-wal`, `-shm` and `-journal` files, including hard links to those SQLite files.
+
+`mark` and `delete` never push changes to the mail server. `delete --yes` removes the local message, its FTS entry and its attachments without rewinding the sync cursor.
 
 ## MCP server
 
@@ -152,11 +160,10 @@ Global options:
 
 - No interactive OAuth2 consent/browser flow: tokens must be supplied through environment variables or obtained with the refresh-token grant (which requires an existing refresh token). Refreshed access tokens are not cached across runs.
 - No EWS/Graph, PGP/S-MIME or desktop UI.
-- No Sent copy and no server-side changes: flag updates are one-way (server to local), local flags and `mark`/`delete` changes are never pushed, and messages are never deleted or expunged on the server. `sync --prune` only deletes local rows whose UID is missing from the server mailbox; pruning is skipped when the server reports an empty mailbox, so a folder that is empty on the server is never emptied locally by `--prune`.
-- `mark`/`delete` update only the local SQLite database. A later `sync` may restore local flags from the server or fetch a locally deleted message again.
+- No Sent copy and no server-side changes: flag updates are one-way (server to local). A later `sync` can restore server flags over local edits. `--prune` never empties a folder based on an empty search result.
 - `send` attachments are read into memory and capped at 25 MiB per file; there is no streaming or resumable upload. Common MIME types are inferred from the file extension and unknown extensions fall back to `application/octet-stream`.
 - `export` renders from the normalized SQLite rows, not from the original MIME source (raw MIME is not stored). Each message is rebuilt from `From`/`To`/`Cc`/`Subject`/`Date`/`Message-ID` headers plus the stored plain-text body; HTML-only mail is converted to text after sanitization. HTML parts, raw MIME structure, attachment contents, flags-as-mailbox-status and all other headers are not exported.
-- mbox output is a basic, uncompressed mbox stream: each message starts with `From <sender> <asctime>` (UTC, derived from the stored date; unknown dates use the Unix epoch), body lines starting with `From ` are escaped as `>From `, and entries end with a blank line. There are no `Content-Length`, `Status`/`X-Status` or `X-Keywords` headers; mbox variants and streaming for very large archives are not implemented (the export is built in memory).
+- mbox output is a basic, uncompressed mbox stream: each message starts with `From <sender> <asctime>` (UTC, derived from the stored date; unknown dates use the Unix epoch), body lines starting with `From ` are escaped as `>From `, and entries end with a blank line. The `Date` header converts stored RFC 3339 dates to RFC 2822 and preserves their UTC offset. There are no `Content-Length`, `Status`/`X-Status` or `X-Keywords` headers; mbox variants and streaming for very large archives are not implemented (the export is built in memory).
 - JSON Lines output has one object per message with `id`, `account`, `folder`, `uid`, `message_id`, `subject`, `from_addr`, `from_name`, `to_addrs`, `cc_addrs`, `date`, `flags`, `body_text` and `attachments` metadata (`id`, `filename`, `content_type`, `size` only, never contents).
 - Both export formats are ordered by message date and local id (oldest first), export all matching rows (no 1000-row `list` cap), match `--account` exactly and `--folder` case-insensitively, and write nothing to stdout except the export body (the summary is printed only when `--output` is used).
 - IMAP/SMTP require network access to real mail servers for end-to-end testing.
