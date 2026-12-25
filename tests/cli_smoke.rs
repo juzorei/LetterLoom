@@ -639,6 +639,131 @@ fn send_dry_run_with_attachments_cc_bcc_and_reply_to() {
     );
 }
 
+fn run_output(root: &Path, command: &[&str], path: &str) -> std::process::Output {
+    Command::new(BIN)
+        .current_dir(root)
+        .args(command)
+        .args(["--output", path])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn export_rejects_sqlite_files_and_aliases() {
+    use letterloom::db::Database;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_config(root);
+    let db = root.join("data/smoke.db");
+    Database::open(&db).unwrap();
+    fs::hard_link(&db, root.join("alias")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&db, root.join("link")).unwrap();
+    for output in [
+        "data/../data/smoke.db",
+        "data/smoke.db",
+        "alias",
+        #[cfg(unix)]
+        "link",
+        #[cfg(windows)]
+        "data/SMOKE.DB-JOURNAL",
+        "alias-journal",
+        "data/smoke.db-journal",
+        "data/smoke.db-wal",
+        "data/smoke.db-shm",
+    ] {
+        let result = run_output(root, &["export"], output);
+        assert!(!result.status.success(), "{output} was overwritten");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("SQLite"),
+            "{result:?}"
+        );
+        assert_eq!(
+            Database::open(&db).unwrap().integrity_check().unwrap(),
+            "ok"
+        );
+    }
+}
+
+#[test]
+fn export_refuses_read_only_output_before_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_config(root);
+    let path = root.join("archive");
+    fs::write(&path, b"previous").unwrap();
+    let original = path.metadata().unwrap().permissions();
+    let mut protected = original.clone();
+    protected.set_readonly(true);
+    fs::set_permissions(&path, protected).unwrap();
+    let result = run_output(root, &["export"], "archive");
+    fs::set_permissions(&path, original).unwrap();
+    assert!(!result.status.success());
+    assert_eq!(fs::read(path).unwrap(), b"previous");
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("read-only"),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn export_replaces_only_the_output_directory_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_config(root);
+    let previous = root.join("previous");
+    fs::write(&previous, b"previous").unwrap();
+    fs::hard_link(&previous, root.join("output")).unwrap();
+    let invalid = run_output(root, &["export"], "output/");
+    assert!(!invalid.status.success());
+    assert_eq!(fs::read(root.join("output")).unwrap(), b"previous");
+    let result = run_output(root, &["export"], "output");
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(fs::read(previous).unwrap(), b"previous");
+    assert!(fs::read(root.join("output")).unwrap().is_empty());
+}
+
+#[test]
+fn download_rejects_the_active_database_and_its_sidecars() {
+    use letterloom::config::Config;
+    use letterloom::db::{Database, NewAttachment, NewMessage};
+    use letterloom::mime::parse_message;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let config = Config::load(&write_config(root)).unwrap();
+    let path = root.join("data/smoke.db");
+    let mut db = Database::open(&path).unwrap();
+    let id = db.upsert_account(&config.accounts[0]).unwrap();
+    let folder = db.get_or_create_folder(id, "INBOX").unwrap();
+    let parsed = parse_message(b"Subject: Test\r\n\r\nmail").unwrap();
+    let mut message = NewMessage::from_parsed(id, folder.id, 1, String::new(), &parsed);
+    message.attachments.push(NewAttachment {
+        filename: "test.txt".into(),
+        content_type: "text/plain".into(),
+        size: 4,
+        data: b"test".to_vec(),
+    });
+    db.upsert_message(&message).unwrap();
+    drop(db);
+    for output in [
+        "data/smoke.db",
+        "data/smoke.db-journal",
+        "data/smoke.db-wal",
+        "data/smoke.db-shm",
+    ] {
+        let result = run_output(root, &["download", "1"], output);
+        assert!(!result.status.success(), "{output} was overwritten");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("SQLite"),
+            "{result:?}"
+        );
+    }
+    let result = run_output(root, &["download", "1"], "nested/attachment");
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(fs::read(root.join("nested/attachment")).unwrap(), b"test");
+}
+
 #[test]
 fn export_writes_mbox_and_jsonl_to_stdout_and_files() {
     use letterloom::config::Config;

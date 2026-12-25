@@ -114,7 +114,10 @@ pub fn format_mbox_message(message: &MessageDetail) -> String {
         out.push_str(&format!("Cc: {cc}\n"));
     }
     out.push_str(&format!("Subject: {}\n", clean_header(&message.subject)));
-    out.push_str(&format!("Date: {}\n", clean_header(&message.date)));
+    let date = DateTime::parse_from_rfc3339(&message.date)
+        .map(|dt| dt.to_rfc2822())
+        .unwrap_or_else(|_| clean_header(&message.date));
+    out.push_str(&format!("Date: {date}\n"));
     if let Some(message_id) = message
         .message_id
         .as_deref()
@@ -234,7 +237,7 @@ mod tests {
         assert!(rendered.contains("To: bob@example.com\n"));
         assert!(rendered.contains("Cc: carol@example.com\n"));
         assert!(rendered.contains("Subject: Report line\n"));
-        assert!(rendered.contains("Date: 2025-04-17T11:12:00+02:00\n"));
+        assert!(rendered.contains("Date: Thu, 17 Apr 2025 11:12:00 +0200\n"));
         assert!(rendered.contains("Message-ID: <m42@example.com>\n"));
         assert!(rendered.contains("\n\nHello Bob\n>From Alice\nbye\n\n"));
         assert!(rendered.ends_with("\n\n"));

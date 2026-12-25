@@ -1,6 +1,7 @@
 //! SQLite storage: schema migrations, accounts/folders, message upserts,
 //! attachments metadata and FTS5 full-text search.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -389,6 +390,14 @@ impl Database {
         db.configure()?;
         db.migrate().context("failed to migrate database")?;
         Ok(db)
+    }
+
+    /// SQLite's actual filename, which can differ from the supplied path (e.g. a URI).
+    pub(crate) fn file_path(&self) -> Result<&Path> {
+        self.conn
+            .path()
+            .map(Path::new)
+            .context("cannot determine SQLite database path")
     }
 
     /// Opens an in-memory database (used by tests).
@@ -869,6 +878,16 @@ impl Database {
             message.attachments = load_attachments(&self.conn, message.id)?;
         }
         Ok(messages)
+    }
+
+    /// UIDs already imported beyond the sync cursor, e.g. after a MIME error.
+    pub(crate) fn stored_uids_after(&self, folder_id: i64, last_uid: u32) -> Result<HashSet<u32>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT uid FROM messages WHERE folder_id = ?1 AND uid > ?2")?;
+        let rows = stmt.query_map(params![folder_id, last_uid], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .context("failed to read stored UIDs beyond the sync cursor")
     }
 
     /// Returns `(uid, flags)` for every stored message in a folder, ordered by

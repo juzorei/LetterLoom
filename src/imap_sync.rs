@@ -1,17 +1,16 @@
 //! IMAP synchronization over TLS (rustls).
 //!
-//! Network access is isolated in this module; UID selection and flag/date
-//! handling are pure functions covered by unit tests. Real IMAP behavior can
-//! only be verified against a live mailbox.
+//! Network access is isolated in this module. Scripted duplex sessions exercise
+//! the IMAP exchange without contacting a mail provider.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use async_imap::imap_proto::{AttributeValue, MailboxDatum, Response, Status};
 use async_imap::types::Flag;
 use async_imap::{Authenticator, Session};
-use futures_util::TryStreamExt;
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -35,7 +34,7 @@ pub struct SyncReport {
     pub folder: String,
     pub uidvalidity: i64,
     pub last_uid: u32,
-    /// Number of new UIDs selected for fetching in this run.
+    /// Number of new UIDs requested in this run.
     pub fetched: usize,
     /// Number of messages parsed and stored in this run.
     pub stored: usize,
@@ -216,41 +215,139 @@ pub fn uids_to_prune(local_uids: &[u32], remote_uids: &[u32]) -> Vec<u32> {
     prune
 }
 
-/// Fetches the current `(uid, flags)` list for every message of the selected
-/// folder using `UID FETCH 1:* (UID FLAGS)`.
-async fn fetch_remote_uid_flags<T>(
+/// These errors occur only after a matching tagged completion. Optional
+/// commands may warn and continue; any other error must end the session.
+#[derive(Debug, thiserror::Error)]
+enum UnusableReply {
+    #[error("{0} was rejected by the server")]
+    Rejected(String),
+    #[error("UID SEARCH completed without a SEARCH response")]
+    MissingSearch,
+    #[error("UID SEARCH returned invalid UID 0")]
+    ZeroUid,
+}
+
+/// async-imap 0.12's uid_search and FETCH streams stop even on NO or BAD.
+/// Only use the collected data after this command's own tagged OK.
+async fn checked_command<T>(
     session: &mut Session<T>,
-    folder_name: &str,
-    account_name: &str,
-) -> Result<Vec<(u32, String)>>
+    command: &str,
+    mut collect: impl FnMut(&Response<'_>),
+) -> Result<()>
 where
     T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
 {
-    let fetches: Vec<async_imap::types::Fetch> = {
-        let stream = timeout(IO_TIMEOUT, session.uid_fetch("1:*", "(UID FLAGS)"))
-            .await
-            .with_context(|| format!("IMAP UID FETCH flags in '{folder_name}' timed out"))?
-            .with_context(|| {
-                format!(
-                    "IMAP UID FETCH flags failed in folder '{folder_name}' (account '{account_name}')"
-                )
-            })?;
-        timeout(IO_TIMEOUT, stream.try_collect::<Vec<_>>())
-            .await
-            .with_context(|| {
-                format!("IMAP UID FETCH flags in '{folder_name}' timed out while reading")
-            })?
-            .with_context(|| {
-                format!(
-                    "IMAP UID FETCH flags failed while reading in folder '{folder_name}' (account '{account_name}')"
-                )
-            })?
-    };
-    Ok(parse_uid_flags(
-        fetches
-            .iter()
-            .map(|fetch| (fetch.uid, format_flags(fetch.flags()))),
-    ))
+    timeout(IO_TIMEOUT, async {
+        let request = session.run_command(command).await?;
+        let mut rejected = false;
+        while let Some(response) = session.read_response().await? {
+            match response.parsed() {
+                Response::Data {
+                    status: Status::Bye,
+                    ..
+                } => bail!("server closed the session during {command}"),
+                Response::Data {
+                    status: Status::No | Status::Bad,
+                    ..
+                } => {
+                    // Drain through the tagged completion before reusing the session.
+                    rejected = true;
+                }
+                Response::Done { tag, status, .. } if tag == &request => {
+                    if *status != Status::Ok || rejected {
+                        bail!(UnusableReply::Rejected(command.to_owned()));
+                    }
+                    return Ok(());
+                }
+                data => collect(data),
+            }
+        }
+        bail!("connection closed before {command} completed")
+    })
+    .await
+    .with_context(|| format!("{command} timed out"))?
+}
+
+async fn checked_uid_search<T>(session: &mut Session<T>, query: &str) -> Result<Vec<u32>>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let mut uids = None;
+    checked_command(session, &format!("UID SEARCH {query}"), |response| {
+        if let Response::MailboxData(MailboxDatum::Search(ids)) = response {
+            uids.get_or_insert_with(Vec::new).extend_from_slice(ids);
+        }
+    })
+    .await?;
+    let uids = uids.context(UnusableReply::MissingSearch)?;
+    if uids.contains(&0) {
+        bail!(UnusableReply::ZeroUid);
+    }
+    Ok(uids)
+}
+
+fn fetch_uid(attrs: &[AttributeValue<'_>]) -> Option<u32> {
+    let mut ids = attrs.iter().filter_map(|attr| match attr {
+        AttributeValue::Uid(id) => Some(*id),
+        _ => None,
+    });
+    let id = ids.next()?;
+    (id != 0 && ids.next().is_none()).then_some(id)
+}
+
+fn fetch_flags(attrs: &[AttributeValue<'_>]) -> Option<String> {
+    attrs.iter().find_map(|attr| match attr {
+        AttributeValue::Flags(flags) => {
+            Some(format_flags(flags.iter().map(|f| Flag::from(f.as_ref()))))
+        }
+        _ => None,
+    })
+}
+
+async fn fetch_message<T>(session: &mut Session<T>, uid: u32) -> Result<Option<(Vec<u8>, String)>>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let command = format!("UID FETCH {uid} (UID FLAGS BODY.PEEK[])");
+    let mut message = None;
+    checked_command(session, &command, |response| {
+        let Response::Fetch(_, attrs) = response else {
+            return;
+        };
+        if message.is_some() || fetch_uid(attrs) != Some(uid) {
+            return;
+        }
+        // Fetch::body() also accepts partial BODY[]<offset> responses.
+        let body = attrs.iter().find_map(|attr| match attr {
+            AttributeValue::BodySection {
+                section: None,
+                index: None,
+                data: Some(data),
+            } if !data.is_empty() => Some(data),
+            _ => None,
+        });
+        if let Some(body) = body {
+            message = Some((body.to_vec(), fetch_flags(attrs).unwrap_or_default()));
+        }
+    })
+    .await?;
+    Ok(message)
+}
+
+async fn fetch_remote_uid_flags<T>(session: &mut Session<T>) -> Result<Vec<(u32, String)>>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let mut fetches = Vec::new();
+    checked_command(session, "UID FETCH 1:* (UID FLAGS)", |response| {
+        if let Response::Fetch(_, attrs) = response {
+            if let Some(flags) = fetch_flags(attrs) {
+                fetches.push((fetch_uid(attrs), flags));
+            }
+        }
+    })
+    .await?;
+    Ok(parse_uid_flags(fetches))
 }
 
 /// SASL authenticator for the IMAP `XOAUTH2` mechanism.
@@ -391,9 +488,8 @@ async fn connect_session(
 /// Synchronizes one configured account (all its folders, or just
 /// `folder_override`) and returns one report per folder.
 ///
-/// Progress (`uidvalidity`, `last_uid`) is committed after every stored or
-/// skipped message, so an interrupted sync resumes without re-fetching
-/// already-processed UIDs.
+/// Progress (`uidvalidity`, `last_uid`) never passes an unprocessed UID.
+/// Later messages can still be stored after a local MIME parse failure.
 pub fn sync_account(
     db: &mut Database,
     account: &AccountConfig,
@@ -440,18 +536,14 @@ async fn sync_account_async(
     prune: bool,
 ) -> Result<Vec<SyncReport>> {
     let mut session = connect_session(account, credential).await?;
-    let outcome: Result<Vec<SyncReport>> = async {
-        let mut reports = Vec::with_capacity(folders.len());
-        for folder in folders {
-            let report =
-                sync_folder(&mut session, db, account_id, account, folder, limit, prune).await?;
-            reports.push(report);
-        }
-        Ok(reports)
+    let mut reports = Vec::with_capacity(folders.len());
+    for folder in folders {
+        let report =
+            sync_folder(&mut session, db, account_id, account, folder, limit, prune).await?;
+        reports.push(report);
     }
-    .await;
     let _ = timeout(LOGOUT_TIMEOUT, session.logout()).await;
-    outcome
+    Ok(reports)
 }
 
 async fn sync_folder<T>(
@@ -468,12 +560,12 @@ where
 {
     let folder = db.get_or_create_folder(account_id, folder_name)?;
 
-    let mailbox = timeout(IO_TIMEOUT, session.select(folder_name))
+    let mailbox = timeout(IO_TIMEOUT, session.examine(folder_name))
         .await
-        .with_context(|| format!("IMAP SELECT '{folder_name}' timed out"))?
+        .with_context(|| format!("IMAP EXAMINE '{folder_name}' timed out"))?
         .with_context(|| {
             format!(
-                "IMAP SELECT failed for folder '{folder_name}' (account '{}'); check that the folder exists",
+                "IMAP EXAMINE failed for folder '{folder_name}' (account '{}'); check that the folder exists",
                 account.name
             )
         })?;
@@ -504,128 +596,109 @@ where
     let selected_uids = match next_uid_search(last_uid) {
         None => Vec::new(),
         Some(search_query) => {
-            let found: std::collections::HashSet<u32> =
-                timeout(IO_TIMEOUT, session.uid_search(&search_query))
-                    .await
-                    .with_context(|| format!("IMAP UID SEARCH in '{folder_name}' timed out"))?
-                    .with_context(|| {
-                        format!(
-                            "IMAP UID SEARCH failed in folder '{folder_name}' (account '{}')",
-                            account.name
-                        )
-                    })?;
-            filter_uids_to_fetch(found, last_uid, limit)
+            let found = checked_uid_search(session, &search_query)
+                .await
+                .with_context(|| {
+                    format!(
+                        "IMAP UID SEARCH failed in folder '{folder_name}' (account '{}')",
+                        account.name
+                    )
+                })?;
+            // Apply the limit to successful imports, not to SEARCH results.
+            filter_uids_to_fetch(found, last_uid, None)
         }
     };
 
-    let fetched = selected_uids.len();
+    let already_stored = db.stored_uids_after(folder.id, last_uid)?;
+    let mut fetched = 0usize;
     let mut stored = 0usize;
     let mut skipped = 0usize;
     let mut warnings: Vec<String> = Vec::new();
 
-    db.update_folder_progress(folder.id, uidvalidity, i64::from(last_uid))?;
-
     for uid in selected_uids {
-        let fetch_query = "(UID FLAGS RFC822)";
-        let fetches: Vec<async_imap::types::Fetch> = {
-            let stream = timeout(IO_TIMEOUT, session.uid_fetch(uid.to_string(), fetch_query))
-                .await
-                .with_context(|| format!("IMAP UID FETCH {uid} in '{folder_name}' timed out"))?
-                .with_context(|| {
-                    format!(
-                        "IMAP UID FETCH {uid} failed in folder '{folder_name}' (account '{}')",
-                        account.name
-                    )
-                })?;
-            timeout(IO_TIMEOUT, stream.try_collect::<Vec<_>>())
-                .await
-                .with_context(|| {
-                    format!("IMAP UID FETCH {uid} in '{folder_name}' timed out while reading")
-                })?
-                .with_context(|| {
-                    format!("IMAP UID FETCH {uid} failed while reading in folder '{folder_name}'")
-                })?
-        };
-
-        if fetches.is_empty() {
-            warnings.push(format!(
-                "UID {uid}: server returned no data (message may have been expunged); skipped"
-            ));
-            skipped += 1;
-            last_uid = last_uid.max(uid);
-            db.update_folder_progress(folder.id, uidvalidity, i64::from(last_uid))?;
-            continue;
-        }
-
-        for fetch in fetches {
-            let item_uid = fetch.uid.unwrap_or(uid);
-            let Some(body) = fetch.body() else {
+        if !already_stored.contains(&uid) {
+            if limit == Some(stored) {
+                break;
+            }
+            fetched += 1;
+            let Some((body, flags)) = fetch_message(session, uid).await.with_context(|| {
+                format!(
+                    "IMAP UID FETCH {uid} failed in folder '{folder_name}' (account '{}')",
+                    account.name
+                )
+            })?
+            else {
                 warnings.push(format!(
-                    "UID {item_uid}: response has no RFC822 body; skipped"
+                    "UID {uid}: no matching body; stopped fetching new mail for retry"
                 ));
                 skipped += 1;
-                last_uid = last_uid.max(item_uid);
-                db.update_folder_progress(folder.id, uidvalidity, i64::from(last_uid))?;
-                continue;
+                break;
             };
-
-            match parse_message(body) {
-                Ok(parsed) => {
-                    let flags = format_flags(fetch.flags());
-                    let new_message =
-                        NewMessage::from_parsed(account_id, folder.id, item_uid, flags, &parsed);
-                    db.upsert_message(&new_message).with_context(|| {
-                        format!("failed to store message UID {item_uid} in folder '{folder_name}'")
-                    })?;
-                    stored += 1;
-                    last_uid = last_uid.max(item_uid);
-                    db.update_folder_progress(folder.id, uidvalidity, i64::from(last_uid))?;
-                }
+            let parsed = match parse_message(&body) {
+                Ok(parsed) => parsed,
                 Err(err) => {
                     warnings.push(format!(
-                        "UID {item_uid}: could not parse MIME ({err}); skipped"
+                        "UID {uid}: could not parse MIME ({err}); will retry on next sync"
                     ));
                     skipped += 1;
-                    last_uid = last_uid.max(item_uid);
-                    db.update_folder_progress(folder.id, uidvalidity, i64::from(last_uid))?;
+                    continue;
                 }
-            }
+            };
+            let new_message = NewMessage::from_parsed(account_id, folder.id, uid, flags, &parsed);
+            db.upsert_message(&new_message).with_context(|| {
+                format!("failed to store message UID {uid} in folder '{folder_name}'")
+            })?;
+            stored += 1;
+        }
+        // Catch up through previously saved UIDs only when no gap remains.
+        if skipped == 0 {
+            last_uid = uid;
+            db.update_folder_progress(folder.id, uidvalidity, i64::from(last_uid))?;
         }
     }
 
-    db.update_folder_progress(folder.id, uidvalidity, i64::from(last_uid))?;
-
-    // Refresh flags for already stored messages and, when requested, remove
-    // local messages that no longer exist on the server. Failures here are
-    // reported as warnings so that new-message syncing is not lost.
+    // A rejected optional command only warrants a warning. On a disconnect
+    // or timeout, abort before sending any further command on this session.
     let mut flags_updated = 0usize;
     let mut pruned = 0usize;
-    match fetch_remote_uid_flags(session, folder_name, &account.name).await {
+    match fetch_remote_uid_flags(session).await {
         Ok(remote_flags) => {
             let local_flags = db.folder_message_flags(folder.id)?;
             let updates = plan_flag_updates(&local_flags, &remote_flags);
             flags_updated = db.apply_flag_updates(folder.id, &updates)?;
 
             if prune {
-                let local_uids: Vec<u32> = local_flags.iter().map(|(uid, _)| *uid).collect();
-                let remote_uids: Vec<u32> = remote_flags.iter().map(|(uid, _)| *uid).collect();
-                if remote_uids.is_empty() && !local_uids.is_empty() {
-                    warnings.push(format!(
-                        "prune skipped: server reported no messages in folder '{folder_name}', local messages kept"
-                    ));
-                } else {
-                    let to_prune = uids_to_prune(&local_uids, &remote_uids);
-                    if !to_prune.is_empty() {
-                        pruned = db.delete_messages_by_uid(folder.id, &to_prune)?;
+                match checked_uid_search(session, "ALL").await {
+                    Err(err) if err.is::<UnusableReply>() => {
+                        warnings.push(format!("prune skipped in '{folder_name}': {err:#}"))
+                    }
+                    Err(err) => {
+                        return Err(err)
+                            .with_context(|| format!("prune interrupted in '{folder_name}'"))
+                    }
+                    Ok(uids) if uids.is_empty() && !local_flags.is_empty() => {
+                        warnings.push(format!(
+                            "prune skipped: server reported no messages in folder '{folder_name}', local messages kept"
+                        ));
+                    }
+                    Ok(uids) => {
+                        let local: Vec<u32> = local_flags.iter().map(|(uid, _)| *uid).collect();
+                        let to_prune = uids_to_prune(&local, &uids);
+                        if !to_prune.is_empty() {
+                            pruned = db.delete_messages_by_uid(folder.id, &to_prune)?;
+                        }
                     }
                 }
             }
         }
-        Err(err) => {
+        Err(err) if err.is::<UnusableReply>() => {
             warnings.push(format!(
                 "could not refresh flags from server ({err:#}); flag updates{} skipped",
                 if prune { " and prune" } else { "" }
             ));
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("flag refresh interrupted in '{folder_name}'"))
         }
     }
 
@@ -647,6 +720,359 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct SyncOutcome {
+        report: Result<SyncReport>,
+        commands: Vec<String>,
+        uids: Vec<u32>,
+        cursor: i64,
+    }
+
+    fn body(uid: u32) -> String {
+        let mail = format!("Subject: Test {uid}\r\n\r\nmail");
+        format!(
+            "* 3 FETCH (UID {uid} FLAGS () BODY[] {{{}}}\r\n{mail})\r\n",
+            mail.len()
+        )
+    }
+
+    // The flags response is deliberately incomplete: it cannot prove that UID 2 is gone.
+    async fn scripted_sync(search: &str, fetch_three: &str, prune: Option<&str>) -> SyncOutcome {
+        let mut db = Database::open_in_memory().unwrap();
+        scripted_sync_with_db(&mut db, search, fetch_three, prune, None).await
+    }
+
+    const FLAGS_REPLY: &str = "* 1 FETCH (UID 1 FLAGS (\\Seen))\r\n";
+
+    async fn scripted_sync_with_db(
+        db: &mut Database,
+        search: &str,
+        fetch_three: &str,
+        prune: Option<&str>,
+        limit: Option<usize>,
+    ) -> SyncOutcome {
+        scripted_sync_with_flags(db, search, fetch_three, prune, limit, FLAGS_REPLY).await
+    }
+
+    async fn scripted_sync_with_flags(
+        db: &mut Database,
+        search: &str,
+        fetch_three: &str,
+        prune: Option<&str>,
+        limit: Option<usize>,
+        flags: &str,
+    ) -> SyncOutcome {
+        use tokio::io::{duplex, AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (stream, server) = duplex(4096);
+        let serve = async {
+            let mut server = BufReader::new(server);
+            server.write_all(b"* OK ready\r\n").await.unwrap();
+            let mut commands = Vec::new();
+            let mut line = String::new();
+            while server.read_line(&mut line).await.unwrap() != 0 {
+                let (tag, command) = line.trim_end().split_once(' ').unwrap();
+                commands.push(command.to_owned());
+                let reply = match command {
+                    s if s.starts_with("LOGIN ") => "".to_string(),
+                    "SELECT \"INBOX\"" | "EXAMINE \"INBOX\"" => {
+                        "* OK [UIDVALIDITY 42] valid\r\n".into()
+                    }
+                    "UID SEARCH UID 3:*" => search.into(),
+                    s if s.starts_with("UID FETCH 3 ") => fetch_three.into(),
+                    s if s.starts_with("UID FETCH 4 ") => body(4),
+                    s if s.starts_with("UID FETCH 5 ") => body(5),
+                    "UID FETCH 1:* (UID FLAGS)" => flags.into(),
+                    "UID SEARCH ALL" => prune.expect("unexpected prune").to_string(),
+                    _ => panic!("unexpected IMAP command: {command}"),
+                };
+                if command == "UID SEARCH ALL"
+                    || reply.contains("{tag}")
+                    || reply.ends_with("EOF")
+                    || reply.ends_with("TIMEOUT")
+                {
+                    server
+                        .write_all(
+                            reply
+                                .trim_end_matches("EOF")
+                                .trim_end_matches("TIMEOUT")
+                                .replace("{tag}", tag)
+                                .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    if reply.ends_with("EOF") {
+                        break;
+                    }
+                } else {
+                    server
+                        .write_all(format!("{reply}{tag} OK done\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                line.clear();
+            }
+            commands
+        };
+        let sync = async {
+            let mut client = async_imap::Client::new(stream);
+            let connection: &mut async_imap::Connection<_> = &mut client;
+            connection.read_response().await.unwrap().unwrap();
+            let mut session = client.login("test", "dummy").await.unwrap();
+            let account = test_account();
+            let id = db.upsert_account(&account).unwrap();
+            let folder = db.get_or_create_folder(id, "INBOX").unwrap();
+            if folder.uidvalidity == 0 {
+                db.update_folder_progress(folder.id, 42, 2).unwrap();
+                let parsed = parse_message(b"Subject: Seed\r\n\r\nmail").unwrap();
+                for uid in [1, 2] {
+                    db.upsert_message(&NewMessage::from_parsed(
+                        id,
+                        folder.id,
+                        uid,
+                        String::new(),
+                        &parsed,
+                    ))
+                    .unwrap();
+                }
+            }
+            let report = sync_folder(
+                &mut session,
+                db,
+                id,
+                &account,
+                "INBOX",
+                limit,
+                prune.is_some(),
+            )
+            .await;
+            let cursor = db.folder_state(id, "INBOX").unwrap().unwrap().last_uid;
+            let uids = db
+                .folder_message_flags(folder.id)
+                .unwrap()
+                .into_iter()
+                .map(|(uid, _)| uid)
+                .collect();
+            (report, cursor, uids)
+        };
+        let (commands, (report, cursor, uids)) = tokio::join!(serve, sync);
+        SyncOutcome {
+            report,
+            commands,
+            uids,
+            cursor,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sync_reads_without_marking_mail_seen() {
+        let result = scripted_sync("* SEARCH 3\r\n", &body(3), None).await;
+        assert_eq!(result.report.unwrap().stored, 1);
+        assert!(result.commands.iter().any(|s| s == "EXAMINE \"INBOX\""));
+        assert!(result
+            .commands
+            .iter()
+            .any(|s| s == "UID FETCH 3 (UID FLAGS BODY.PEEK[])"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sync_only_stores_the_requested_uid_once() {
+        let responses = format!(
+            "{}* 3 FETCH (UID 3 FLAGS ())\r\n{}{}{}",
+            body(99),
+            body(7).replace("UID 7 ", ""),
+            body(3),
+            body(3)
+        );
+        let result = scripted_sync("* SEARCH 3\r\n", &responses, None).await;
+        let report = result.report.unwrap();
+        assert_eq!(result.cursor, 3);
+        assert_eq!(result.uids, [1, 2, 3]);
+        assert_eq!((report.last_uid, report.stored, report.skipped), (3, 1, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sync_stops_before_missing_or_unusable_uid_even_when_a_later_uid_exists() {
+        for data in [
+            "",
+            "* 3 FETCH (UID 3 FLAGS ())\r\n",
+            "* 3 FETCH (UID 3 BODY[] NIL)\r\n",
+            &body(99),
+            &body(3).replace("UID 3 ", ""),
+            "* 3 FETCH (UID 3 BODY[] \"\")\r\n",
+        ] {
+            let result = scripted_sync("* SEARCH 3 4\r\n", data, None).await;
+            let report = result.report.unwrap();
+            assert_eq!(result.cursor, 2, "{data:?}");
+            assert_eq!(result.uids, [1, 2]);
+            assert_eq!((report.last_uid, report.stored, report.skipped), (2, 0, 1));
+            assert!(!report.warnings.is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_body_is_not_a_complete_message_even_at_offset_zero() {
+        for section in ["BODY[]<0>", "BODY[]<20>", "BODY[TEXT]"] {
+            let fragment = body(3).replace("BODY[]", section);
+            let result = scripted_sync("* SEARCH 3 4\r\n", &fragment, None).await;
+            assert_eq!(result.cursor, 2, "{section}");
+            assert_eq!(result.uids, [1, 2]);
+            assert_eq!(result.report.unwrap().stored, 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fetch_requires_a_matching_tagged_ok_before_persisting() {
+        for end in [
+            "{tag} NO rejected\r\n",
+            "{tag} BAD rejected\r\n",
+            "other OK done\r\n{tag} NO failed\r\n",
+            "* BYE abort\r\n{tag} OK done\r\n",
+            "EOF",
+            "other OK done\r\nTIMEOUT",
+        ] {
+            let result =
+                scripted_sync("* SEARCH 3 4\r\n", &format!("{}{end}", body(3)), None).await;
+            assert_eq!(result.cursor, 2, "{end:?}");
+            assert_eq!(result.uids, [1, 2]);
+            assert!(result.report.is_err(), "{end:?}");
+            assert!(result.commands.last().unwrap().starts_with("UID FETCH 3 "));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalid_mime_does_not_starve_later_mail_or_consume_the_limit() {
+        let mut db = Database::open_in_memory().unwrap();
+        let search = "* SEARCH 3 4 5\r\n";
+        let bad = "* 3 FETCH (UID 3 BODY[] {8}\r\nbroken\r\n)\r\n";
+        assert!(parse_message(b"broken\r\n").is_err());
+        let first = scripted_sync_with_db(&mut db, search, bad, None, Some(1)).await;
+        assert_eq!(first.uids, [1, 2, 4]);
+        assert_eq!(first.cursor, 2);
+        let report = first.report.unwrap();
+        assert_eq!((report.fetched, report.stored, report.skipped), (2, 1, 1));
+        assert!(!report.warnings.is_empty());
+
+        let second = scripted_sync_with_db(&mut db, search, bad, None, Some(1)).await;
+        assert_eq!(second.uids, [1, 2, 4, 5]);
+        assert_eq!(second.cursor, 2);
+        assert!(!second
+            .commands
+            .iter()
+            .any(|s| s.starts_with("UID FETCH 4 ")));
+        assert_eq!(second.report.unwrap().stored, 1);
+
+        let fixed = scripted_sync_with_db(&mut db, search, &body(3), None, Some(1)).await;
+        assert_eq!(fixed.uids, [1, 2, 3, 4, 5]);
+        assert_eq!(fixed.cursor, 5);
+        let report = fixed.report.unwrap();
+        assert_eq!((report.fetched, report.stored, report.skipped), (1, 1, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prune_rejects_any_search_result_containing_uid_zero() {
+        for reply in [
+            "* SEARCH 0\r\n{tag} OK done\r\n",
+            "* SEARCH 1\r\n* SEARCH 0\r\n{tag} OK done\r\n",
+        ] {
+            let result = scripted_sync("* SEARCH\r\n", "", Some(reply)).await;
+            assert_eq!(result.uids, [1, 2]);
+            let report = result.report.unwrap();
+            assert_eq!(report.pruned, 0);
+            assert!(!report.warnings.is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn incomplete_incremental_search_cannot_skip_a_uid() {
+        for reply in [
+            "* SEARCH 4\r\n{tag} NO partial\r\n",
+            "* SEARCH 0 4\r\n{tag} OK done\r\n",
+        ] {
+            let result = scripted_sync(reply, "", None).await;
+            assert_eq!(result.cursor, 2);
+            assert_eq!(result.uids, [1, 2]);
+            assert!(result.report.is_err());
+            assert_eq!(result.commands.last().unwrap(), "UID SEARCH UID 3:*");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_flag_refresh_neither_updates_flags_nor_runs_prune() {
+        let mut db = Database::open_in_memory().unwrap();
+        let result = scripted_sync_with_flags(
+            &mut db,
+            "* SEARCH\r\n",
+            "",
+            Some("* SEARCH 1\r\n{tag} OK done\r\n"),
+            None,
+            &format!("{FLAGS_REPLY}{{tag}} NO failed\r\n"),
+        )
+        .await;
+        assert_eq!(result.commands.last().unwrap(), "UID FETCH 1:* (UID FLAGS)");
+        assert_eq!(result.uids, [1, 2]);
+        let report = result.report.unwrap();
+        assert_eq!((report.flags_updated, report.pruned), (0, 0));
+        assert!(!report.warnings.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interrupted_flag_refresh_aborts_the_session_before_prune() {
+        for end in ["* BYE closing\r\n{tag} OK done\r\n", "EOF", "TIMEOUT"] {
+            let mut db = Database::open_in_memory().unwrap();
+            let result = scripted_sync_with_flags(
+                &mut db,
+                "* SEARCH\r\n",
+                "",
+                Some("* SEARCH 1\r\n{tag} OK done\r\n"),
+                None,
+                &format!("{FLAGS_REPLY}{end}"),
+            )
+            .await;
+            assert_eq!(result.commands.last().unwrap(), "UID FETCH 1:* (UID FLAGS)");
+            assert!(result.report.is_err(), "{end:?}");
+            assert_eq!(result.uids, [1, 2]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interrupted_prune_aborts_the_session_without_deleting_mail() {
+        for end in ["EOF", "", "* BYE closing\r\n{tag} OK done\r\n"] {
+            let reply = format!("* SEARCH 1\r\n{end}");
+            let result = scripted_sync("* SEARCH\r\n", "", Some(&reply)).await;
+            assert_eq!(result.uids, [1, 2], "{reply:?}");
+            assert!(result.report.is_err(), "{reply:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prune_keeps_local_mail_without_a_confirmed_nonempty_search() {
+        for reply in [
+            "* SEARCH 1\r\n{tag} NO failed\r\n",
+            "* SEARCH 1\r\n{tag} BAD failed\r\n",
+            "* SEARCH 1\r\n* NO incomplete\r\n{tag} OK done\r\n",
+            "* SEARCH 1\r\nother OK unrelated\r\n{tag} NO failed\r\n",
+            "{tag} OK done\r\n",
+            "* SEARCH\r\n{tag} OK done\r\n",
+        ] {
+            let result = scripted_sync("* SEARCH\r\n", "", Some(reply)).await;
+            let report = result.report.unwrap();
+            assert_eq!(result.uids, [1, 2], "{reply:?}");
+            assert_eq!(report.pruned, 0);
+            assert!(!report.warnings.is_empty(), "{reply:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prune_uses_all_search_results_instead_of_partial_flags() {
+        let result = scripted_sync(
+            "* SEARCH\r\n",
+            "",
+            Some("* SEARCH 2\r\n* SEARCH 5\r\n{tag} OK done\r\n"),
+        )
+        .await;
+        assert_eq!(result.report.unwrap().pruned, 1);
+        assert_eq!(result.uids, [2]);
+    }
 
     #[test]
     fn uid_search_starts_after_last_uid() {
@@ -713,10 +1139,8 @@ password_env = "WORK_PASSWORD"
         assert!(err.contains("personal"));
     }
 
-    #[test]
-    fn zero_limit_is_rejected_before_any_network_access() {
-        let mut db = Database::open_in_memory().unwrap();
-        let account = AccountConfig {
+    fn test_account() -> AccountConfig {
+        AccountConfig {
             name: "personal".to_string(),
             email: "me@example.com".to_string(),
             imap_host: "imap.invalid".to_string(),
@@ -729,7 +1153,13 @@ password_env = "WORK_PASSWORD"
             password_env: "LETTERLOOM_NEVER_SET_PASSWORD".to_string(),
             oauth2: None,
             folders: vec!["INBOX".to_string()],
-        };
+        }
+    }
+
+    #[test]
+    fn zero_limit_is_rejected_before_any_network_access() {
+        let mut db = Database::open_in_memory().unwrap();
+        let account = test_account();
         let err = sync_account(&mut db, &account, None, Some(0), false).unwrap_err();
         assert!(err.to_string().contains("at least 1"));
     }

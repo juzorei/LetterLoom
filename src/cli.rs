@@ -84,7 +84,7 @@ pub struct SyncArgs {
     /// Sync only this folder (default: folders listed in the account config).
     #[arg(long, value_name = "FOLDER")]
     pub folder: Option<String>,
-    /// Maximum number of new messages to fetch per folder.
+    /// Maximum number of new messages to store per folder (MIME failures do not count).
     #[arg(long, value_name = "N", value_parser = parse_limit)]
     pub limit: Option<usize>,
     /// Delete local messages whose UID no longer exists on the server.
@@ -612,17 +612,96 @@ fn message_detail_json(message: &MessageDetail) -> serde_json::Value {
     })
 }
 
+// Do not open and close a second handle to a SQLite file on Unix: closing
+// it could release the process's POSIX locks on that inode.
+#[cfg(unix)]
+fn is_same_file(left: &Path, right: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let (a, b) = (left.metadata()?, right.metadata()?);
+    Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+#[cfg(not(unix))]
+use same_file::is_same_file;
+
+fn write_output(db: &Path, output: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+
+    let name = output.file_name().context("output must name a file")?;
+    // Path::file_name strips trailing separators and '/.'. Do not silently
+    // turn a directory-only path into a request to replace an existing file.
+    if !output
+        .as_os_str()
+        .as_encoded_bytes()
+        .ends_with(name.as_encoded_bytes())
+    {
+        bail!("output must name a file, not a directory");
+    }
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let parent = parent.canonicalize()?;
+    let target = parent.join(name);
+    #[cfg(windows)]
+    if name.to_string_lossy().ends_with(['.', ' ']) || name.to_string_lossy().contains(':') {
+        bail!("ambiguous Windows output filename");
+    }
+    let exists = match target.symlink_metadata() {
+        Ok(meta) if !meta.is_file() => {
+            bail!("refusing to replace a link or non-regular file with SQLite output")
+        }
+        Ok(meta) if meta.permissions().readonly() => bail!("refusing to replace a read-only file"),
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
+    if !db.as_os_str().is_empty() {
+        const SIDECARS: [&str; 3] = ["wal", "shm", "journal"];
+        let resolved = db.canonicalize()?;
+        // Even before a sidecar exists, its base name can be a hard link,
+        // short name or other alias for the open database.
+        if let Some((base, _)) = name
+            .to_str()
+            .and_then(|s| s.rsplit_once('-'))
+            .filter(|(_, suffix)| SIDECARS.iter().any(|s| s.eq_ignore_ascii_case(suffix)))
+        {
+            let base = parent.join(base);
+            if base.try_exists()? && is_same_file(&base, db)? {
+                bail!("refusing to overwrite a SQLite sidecar file");
+            }
+        }
+        if exists {
+            if is_same_file(&target, db)? {
+                bail!("refusing to overwrite the SQLite database");
+            }
+            // Also reject unrelated names linked to an existing sidecar.
+            for base in [db, resolved.as_path()] {
+                for suffix in SIDECARS {
+                    let mut path = base.as_os_str().to_owned();
+                    path.push(format!("-{suffix}"));
+                    let sidecar = Path::new(&path);
+                    if sidecar.try_exists()? && is_same_file(&target, sidecar)? {
+                        bail!("refusing to overwrite a SQLite sidecar file");
+                    }
+                }
+            }
+        }
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(data)?;
+    temp.as_file().sync_all()?;
+    temp.persist(target)?;
+    Ok(())
+}
+
 fn cmd_download(db_path: &Path, args: DownloadArgs) -> Result<()> {
     let db = Database::open(db_path)?;
     let Some(attachment) = db.attachment_content(args.attachment_id)? else {
         bail!("attachment {} not found", args.attachment_id);
     };
-    if let Some(parent) = args.output.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    std::fs::write(&args.output, &attachment.data)
+    write_output(db.file_path()?, &args.output, &attachment.data)
         .with_context(|| format!("failed to write {}", args.output.display()))?;
     println!(
         "saved {} ({} bytes) from attachment {} -> {}",
@@ -647,14 +726,7 @@ fn cmd_export(db_path: &Path, args: ExportArgs) -> Result<()> {
     let rendered = render_export(&messages, args.format)?;
     match args.output {
         Some(path) => {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent).with_context(|| {
-                        format!("failed to create export directory '{}'", parent.display())
-                    })?;
-                }
-            }
-            fs::write(&path, rendered.as_bytes())
+            write_output(db.file_path()?, &path, rendered.as_bytes())
                 .with_context(|| format!("failed to write {}", path.display()))?;
             println!(
                 "exported {} message(s) as {} -> {}",
